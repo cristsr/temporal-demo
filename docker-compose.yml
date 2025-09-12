@@ -1,0 +1,31 @@
+version: '3.5'
+
+services:
+  temporal:
+    container_name: temporal
+    image: temporalio/auto-setup:1.18.0
+    ports:
+      - "7233:7233"
+    environment:
+      - CASSANDRA_SEEDS=cassandra
+      - DYNAMIC_CONFIG_FILE_PATH=config/dynamicconfig/development.yaml
+    depends_on:
+      - cassandra
+
+  temporal-ui:
+    container_name: temporal-ui
+    image: temporalio/ui:2.8.0
+    ports:
+      - "8080:8080"
+    environment:
+      - TEMPORAL_ADDRESS=temporal:7233
+    depends_on:
+      - temporal
+
+  cassandra:
+    container_name: cassandra
+    image: cassandra:3.11.9
+    ports:
+      - "9042:9042"
+    environment:
+      - CASSANDRA_CLUSTER_NAME=temporal
