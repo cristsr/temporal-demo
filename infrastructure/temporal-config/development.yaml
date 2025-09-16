@@ -1,0 +1,126 @@
+# infrastructure/temporal-config/development.yaml
+# This file should contain ONLY dynamic configuration
+
+limit.maxIDLength:
+  - value: 1000
+    constraints: {}
+
+system.forceSearchAttributesCacheRefreshOnRead:
+  - value: true
+    constraints: {}
+
+system.enableLogCustomerQueryParameter:
+  - value: true
+    constraints: {}
+
+system.defaultWorkflowRetentionTTL:
+  - value: "72h"
+    constraints: {}
+
+system.memoryLimitError:
+  - value: "1GB"
+    constraints: {}
+
+system.memoryLimitWarn:
+  - value: "800MB"
+    constraints: {}
+
+worker.taskQueueScannerEnabled:
+  - value: true
+    constraints: {}
+
+worker.taskQueueScannerInterval:
+  - value: "5s"
+    constraints: {}
+
+system.enableSampleLogging:
+  - value: true
+    constraints: {}
+
+system.sampleLoggingRate:
+  - value: 0.1
+    constraints: {}
+
+frontend.rps:
+  - value: 2000
+    constraints: {}
+
+frontend.globalRPS:
+  - value: 10000
+    constraints: {}
+
+frontend.enableClientVersionCheck:
+  - value: false
+    constraints: {}
+
+system.transactionSizeLimit:
+  - value: "4MB"
+    constraints: {}
+
+system.blobSizeLimitError:
+  - value: "2MB"
+    constraints: {}
+
+system.blobSizeLimitWarn:
+  - value: "512KB"
+    constraints: {}
+
+system.maxWorkflowExecutionSize:
+  - value: "50MB"
+    constraints: {}
+
+system.defaultWorkflowTaskTimeout:
+  - value: "10s"
+    constraints: {}
+
+system.defaultActivityTaskTimeout:
+  - value: "30s"
+    constraints: {}
+
+system.enableReplication:
+  - value: false
+    constraints: {}
+
+system.enableArchival:
+  - value: false
+    constraints: {}
+
+system.advancedVisibilityWritingMode:
+  - value: "dual"
+    constraints: {}
+
+system.enableReadFromClosedExecutionV2:
+  - value: true
+    constraints: {}
+
+system.enableWorkflowExecutionMetrics:
+  - value: true
+    constraints: {}
+
+system.enableActivityMetrics:
+  - value: true
+    constraints: {}
+
+system.metricsScope:
+  - value: "resilience_lab"
+    constraints: {}
+
+system.enableDebugMode:
+  - value: true
+    constraints: {}
+
+frontend.enableTokenNamespaceEnforcement:
+  - value: false
+    constraints: {}
+
+system.enableStackTrace:
+  - value: true
+    constraints: {}
+
+worker.maxConcurrentWorkflowTaskPollers:
+  - value: 10
+    constraints: {}
+
+worker.maxConcurrentActivityTaskPollers:
+  - value: 20
+    constraints: {}

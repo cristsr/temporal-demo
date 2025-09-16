@@ -1,31 +1,314 @@
-version: '3.5'
-
+# docker-compose.yml - Versión con resiliencia completa
 services:
+  # ===== TEMPORAL STACK =====
   temporal:
     container_name: temporal
-    image: temporalio/auto-setup:1.18.0
+    image: temporalio/auto-setup:1.24.0
     ports:
       - "7233:7233"
     environment:
-      - CASSANDRA_SEEDS=cassandra
+      - DB=postgres12
+      - DB_PORT=5432
+      - POSTGRES_USER=temporal
+      - POSTGRES_PWD=temporal
+      - POSTGRES_SEEDS=postgres
       - DYNAMIC_CONFIG_FILE_PATH=config/dynamicconfig/development.yaml
+      - SQL_POSTGRES_USER=temporal
+      - SQL_POSTGRES_PASSWORD=temporal
+      - SQL_HOST=postgres
+      - SQL_PORT=5432
+      - SQL_DATABASE=temporal
     depends_on:
-      - cassandra
+      postgres:
+        condition: service_healthy
+    volumes:
+      - ./infrastructure/temporal-config:/etc/temporal/config/dynamicconfig
+    networks:
+      - resilience-net
+    healthcheck:
+      test: ["CMD", "temporal", "workflow", "list", "--address", "localhost:7233"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+      start_period: 30s
+    restart: unless-stopped
 
   temporal-ui:
     container_name: temporal-ui
-    image: temporalio/ui:2.8.0
+    image: temporalio/ui:2.21.0
     ports:
       - "8080:8080"
     environment:
       - TEMPORAL_ADDRESS=temporal:7233
     depends_on:
       - temporal
+    networks:
+      - resilience-net
+    restart: unless-stopped
 
-  cassandra:
-    container_name: cassandra
-    image: cassandra:3.11.9
+  # ===== DATABASE STACK =====
+  postgres:
+    container_name: postgres
+    image: postgres:15-alpine
     ports:
-      - "9042:9042"
+      - "5432:5432"
     environment:
-      - CASSANDRA_CLUSTER_NAME=temporal
+      - POSTGRES_DB=resilience_lab
+      - POSTGRES_USER=temporal
+      - POSTGRES_PASSWORD=temporal
+      - POSTGRES_MULTIPLE_DATABASES=temporal,resilience_lab
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+      - ./infrastructure/postgres-init:/docker-entrypoint-initdb.d
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U temporal -d resilience_lab"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 30s
+    networks:
+      - resilience-net
+    restart: unless-stopped
+
+  # PostgreSQL secundario para failover
+  postgres-secondary:
+    container_name: postgres-secondary
+    image: postgres:15-alpine
+    ports:
+      - "5433:5432"
+    environment:
+      - POSTGRES_DB=resilience_lab_backup
+      - POSTGRES_USER=backup
+      - POSTGRES_PASSWORD=backup123
+    volumes:
+      - postgres_secondary_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U backup -d resilience_lab_backup"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    networks:
+      - resilience-net
+    restart: unless-stopped
+
+  mongo:
+    container_name: mongo
+    image: mongo:6.0
+    ports:
+      - "27017:27017"
+    environment:
+      - MONGO_INITDB_ROOT_USERNAME=admin
+      - MONGO_INITDB_ROOT_PASSWORD=admin123
+      - MONGO_INITDB_DATABASE=catalog
+    volumes:
+      - mongo_data:/data/db
+      - ./infrastructure/mongo-init:/docker-entrypoint-initdb.d
+    healthcheck:
+      test: ["CMD", "mongosh", "--eval", "db.adminCommand('ping')"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 30s
+    networks:
+      - resilience-net
+    restart: unless-stopped
+
+  # ===== REDIS PRIMARY =====
+  redis:
+    container_name: redis
+    image: redis:7-alpine
+    ports:
+      - "6379:6379"
+    command: redis-server --appendonly yes --maxmemory 256mb --maxmemory-policy allkeys-lru --save 60 1 --save 300 10
+    volumes:
+      - redis_data:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 5
+    networks:
+      - resilience-net
+    restart: unless-stopped
+
+  # ===== REDIS SECONDARY (FAILOVER) =====
+  redis-secondary:
+    container_name: redis-secondary
+    image: redis:7-alpine
+    ports:
+      - "6380:6379"
+    command: redis-server --appendonly yes --maxmemory 256mb --maxmemory-policy allkeys-lru --save 60 1
+    volumes:
+      - redis_secondary_data:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 5
+    networks:
+      - resilience-net
+    restart: unless-stopped
+
+  # ===== MONITORING STACK =====
+  prometheus:
+    container_name: prometheus
+    image: prom/prometheus:v2.45.0
+    ports:
+      - "9090:9090"
+    volumes:
+      - ./monitoring/prometheus.yml:/etc/prometheus/prometheus.yml
+      - prometheus_data:/prometheus
+    command:
+      - "--config.file=/etc/prometheus/prometheus.yml"
+      - "--storage.tsdb.retention.time=30d"
+      - "--storage.tsdb.retention.size=5GB"
+      - "--storage.tsdb.wal-compression"
+    networks:
+      - resilience-net
+    restart: unless-stopped
+
+  grafana:
+    container_name: grafana
+    image: grafana/grafana:10.0.0
+    ports:
+      - "3001:3000"
+    environment:
+      - GF_SECURITY_ADMIN_PASSWORD=admin123
+      - GF_SECURITY_ADMIN_USER=admin
+      - GF_USERS_ALLOW_SIGN_UP=false
+    volumes:
+      - grafana_data:/var/lib/grafana
+      - ./monitoring/grafana/provisioning:/etc/grafana/provisioning
+      - ./monitoring/grafana/dashboards:/var/lib/grafana/dashboards:ro
+    depends_on:
+      - prometheus
+    networks:
+      - resilience-net
+    restart: unless-stopped
+
+  # ===== CHAOS SIMULATOR (OPTIONAL) =====
+  chaos-simulator:
+    container_name: chaos-simulator
+    build:
+      context: ./chaos-simulator
+      dockerfile: Dockerfile
+    ports:
+      - "3002:3000"
+    environment:
+      - NODE_ENV=development
+      - TARGET_HOST=resilience-app
+      - TARGET_PORT=3000
+    volumes:
+      - ./chaos-simulator:/app
+      - /app/node_modules
+    depends_on:
+      resilience-app:
+        condition: service_started
+    networks:
+      - resilience-net
+    profiles: ["chaos"]  # Only start with --profile chaos
+
+  # ===== APLICACIÓN PRINCIPAL =====
+  resilience-app:
+    container_name: resilience-app
+    build:
+      context: .
+      dockerfile: Dockerfile
+      target: development
+    ports:
+      - "3000:3000"
+      - "9229:9229" # Debug port
+    environment:
+      - NODE_ENV=development
+
+      # Primary services
+      - POSTGRES_HOST=postgres
+      - POSTGRES_PORT=5432
+      - POSTGRES_USER=temporal
+      - POSTGRES_PASSWORD=temporal
+      - POSTGRES_DB=resilience_lab
+
+      # Secondary PostgreSQL for failover
+      - POSTGRES_SECONDARY_HOST=postgres-secondary
+      - POSTGRES_SECONDARY_PORT=5432
+      - POSTGRES_SECONDARY_USER=backup
+      - POSTGRES_SECONDARY_PASSWORD=backup123
+      - POSTGRES_SECONDARY_DB=resilience_lab_backup
+
+      # MongoDB
+      - MONGO_HOST=mongo
+      - MONGO_PORT=27017
+      - MONGO_USER=admin
+      - MONGO_PASSWORD=admin123
+      - MONGO_DB=catalog
+
+      # Redis primary
+      - REDIS_HOST=redis
+      - REDIS_PORT=6379
+
+      # Redis secondary for failover
+      - REDIS_SECONDARY_HOST=redis-secondary
+      - REDIS_SECONDARY_PORT=6379
+
+      # Temporal
+      - TEMPORAL_HOST=temporal
+      - TEMPORAL_PORT=7233
+      - TEMPORAL_ENABLED=true
+      - TEMPORAL_NAMESPACE=default
+      - TEMPORAL_TASK_QUEUE=resilience-lab
+
+      # Resilience configuration
+      - ENABLE_METRICS=true
+      - ENABLE_HEALTH_CHECKS=true
+      - CIRCUIT_BREAKER_ENABLED=true
+      - RETRY_ENABLED=true
+      - FALLBACK_ENABLED=true
+
+      # Monitoring
+      - LOG_LEVEL=debug
+      - HEALTH_CHECK_INTERVAL=5000
+      - SNAPSHOT_INTERVAL=30000
+    depends_on:
+      postgres:
+        condition: service_healthy
+      mongo:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      redis-secondary:
+        condition: service_healthy
+      temporal:
+        condition: service_started
+    volumes:
+      - ./src:/app/src
+      - ./package.json:/app/package.json
+      - ./tsconfig.json:/app/tsconfig.json
+      - ./nest-cli.json:/app/nest-cli.json
+      - /app/node_modules
+    networks:
+      - resilience-net
+    command: npm run start:debug
+    restart: unless-stopped
+
+volumes:
+  postgres_data:
+    driver: local
+  postgres_secondary_data:
+    driver: local
+  mongo_data:
+    driver: local
+  redis_data:
+    driver: local
+  redis_secondary_data:
+    driver: local
+  prometheus_data:
+    driver: local
+  grafana_data:
+    driver: local
+
+networks:
+  resilience-net:
+    driver: bridge
+    ipam:
+      config:
+        - subnet: 172.20.0.0/16

@@ -1,0 +1,550 @@
+{
+  "dashboard": {
+    "id": null,
+    "title": "Circuit Breaker Dashboard",
+    "tags": ["circuit-breaker", "resilience", "fallback"],
+    "style": "dark",
+    "timezone": "browser",
+    "editable": true,
+    "graphTooltip": 1,
+    "time": {
+      "from": "now-15m",
+      "to": "now"
+    },
+    "timepicker": {
+      "refresh_intervals": ["5s", "10s", "30s", "1m"],
+      "time_options": ["5m", "15m", "1h", "6h"]
+    },
+    "refresh": "5s",
+    "schemaVersion": 39,
+    "version": 1,
+    "panels": [
+      {
+        "id": 1,
+        "title": "Circuit Breaker States",
+        "type": "stat",
+        "targets": [
+          {
+            "expr": "resilience_lab_circuit_breaker_state{service=\"postgres\"}",
+            "legendFormat": "PostgreSQL",
+            "refId": "A"
+          },
+          {
+            "expr": "resilience_lab_circuit_breaker_state{service=\"mongodb\"}",
+            "legendFormat": "MongoDB",
+            "refId": "B"
+          },
+          {
+            "expr": "resilience_lab_circuit_breaker_state{service=\"redis\"}",
+            "legendFormat": "Redis",
+            "refId": "C"
+          },
+          {
+            "expr": "resilience_lab_circuit_breaker_state{service=\"temporal\"}",
+            "legendFormat": "Temporal",
+            "refId": "D"
+          }
+        ],
+        "fieldConfig": {
+          "defaults": {
+            "color": {
+              "mode": "thresholds"
+            },
+            "mappings": [
+              {
+                "options": {
+                  "0": {
+                    "text": "CLOSED",
+                    "color": "green"
+                  },
+                  "1": {
+                    "text": "OPEN",
+                    "color": "red"
+                  },
+                  "2": {
+                    "text": "HALF_OPEN",
+                    "color": "yellow"
+                  }
+                },
+                "type": "value"
+              }
+            ],
+            "thresholds": {
+              "steps": [
+                {
+                  "color": "green",
+                  "value": null
+                },
+                {
+                  "color": "yellow",
+                  "value": 2
+                },
+                {
+                  "color": "red",
+                  "value": 1
+                }
+              ]
+            },
+            "unit": "none"
+          }
+        },
+        "gridPos": {
+          "h": 8,
+          "w": 24,
+          "x": 0,
+          "y": 0
+        },
+        "options": {
+          "orientation": "horizontal",
+          "reduceOptions": {
+            "values": false,
+            "calcs": ["lastNotNull"],
+            "fields": ""
+          }
+        }
+      },
+      {
+        "id": 2,
+        "title": "Circuit Breaker Trips Over Time",
+        "type": "timeseries",
+        "targets": [
+          {
+            "expr": "increase(resilience_lab_circuit_breaker_trips_total{service=\"postgres\"}[1m])",
+            "legendFormat": "PostgreSQL Trips",
+            "refId": "A"
+          },
+          {
+            "expr": "increase(resilience_lab_circuit_breaker_trips_total{service=\"mongodb\"}[1m])",
+            "legendFormat": "MongoDB Trips",
+            "refId": "B"
+          },
+          {
+            "expr": "increase(resilience_lab_circuit_breaker_trips_total{service=\"redis\"}[1m])",
+            "legendFormat": "Redis Trips",
+            "refId": "C"
+          },
+          {
+            "expr": "increase(resilience_lab_circuit_breaker_trips_total{service=\"temporal\"}[1m])",
+            "legendFormat": "Temporal Trips",
+            "refId": "D"
+          }
+        ],
+        "fieldConfig": {
+          "defaults": {
+            "color": {
+              "mode": "palette-classic"
+            },
+            "unit": "short",
+            "min": 0,
+            "custom": {
+              "drawStyle": "line",
+              "lineInterpolation": "stepAfter",
+              "lineWidth": 2,
+              "fillOpacity": 20,
+              "gradientMode": "none",
+              "spanNulls": false,
+              "insertNulls": false,
+              "showPoints": "always",
+              "pointSize": 5
+            }
+          }
+        },
+        "gridPos": {
+          "h": 8,
+          "w": 12,
+          "x": 0,
+          "y": 8
+        },
+        "options": {
+          "legend": {
+            "calcs": ["sum", "max"],
+            "displayMode": "table",
+            "placement": "bottom"
+          },
+          "tooltip": {
+            "mode": "multi",
+            "sort": "desc"
+          }
+        }
+      },
+      {
+        "id": 3,
+        "title": "Request Success Rate per Service",
+        "type": "timeseries",
+        "targets": [
+          {
+            "expr": "rate(resilience_lab_circuit_breaker_requests_total{service=\"postgres\",result=\"success\"}[5m]) / rate(resilience_lab_circuit_breaker_requests_total{service=\"postgres\"}[5m]) * 100",
+            "legendFormat": "PostgreSQL Success Rate",
+            "refId": "A"
+          },
+          {
+            "expr": "rate(resilience_lab_circuit_breaker_requests_total{service=\"mongodb\",result=\"success\"}[5m]) / rate(resilience_lab_circuit_breaker_requests_total{service=\"mongodb\"}[5m]) * 100",
+            "legendFormat": "MongoDB Success Rate",
+            "refId": "B"
+          },
+          {
+            "expr": "rate(resilience_lab_circuit_breaker_requests_total{service=\"redis\",result=\"success\"}[5m]) / rate(resilience_lab_circuit_breaker_requests_total{service=\"redis\"}[5m]) * 100",
+            "legendFormat": "Redis Success Rate",
+            "refId": "C"
+          }
+        ],
+        "fieldConfig": {
+          "defaults": {
+            "color": {
+              "mode": "palette-classic"
+            },
+            "unit": "percent",
+            "min": 0,
+            "max": 100,
+            "thresholds": {
+              "steps": [
+                {
+                  "color": "red",
+                  "value": null
+                },
+                {
+                  "color": "yellow",
+                  "value": 80
+                },
+                {
+                  "color": "green",
+                  "value": 95
+                }
+              ]
+            },
+            "custom": {
+              "drawStyle": "line",
+              "lineInterpolation": "linear",
+              "lineWidth": 2,
+              "fillOpacity": 15,
+              "gradientMode": "opacity"
+            }
+          }
+        },
+        "gridPos": {
+          "h": 8,
+          "w": 12,
+          "x": 12,
+          "y": 8
+        },
+        "options": {
+          "legend": {
+            "calcs": ["last", "min"],
+            "displayMode": "table",
+            "placement": "bottom"
+          },
+          "tooltip": {
+            "mode": "multi",
+            "sort": "desc"
+          }
+        }
+      },
+      {
+        "id": 4,
+        "title": "Response Time Distribution by Service",
+        "type": "timeseries",
+        "targets": [
+          {
+            "expr": "histogram_quantile(0.50, rate(resilience_lab_circuit_breaker_request_duration_seconds_bucket{service=\"postgres\"}[5m]))",
+            "legendFormat": "PostgreSQL P50",
+            "refId": "A"
+          },
+          {
+            "expr": "histogram_quantile(0.95, rate(resilience_lab_circuit_breaker_request_duration_seconds_bucket{service=\"postgres\"}[5m]))",
+            "legendFormat": "PostgreSQL P95",
+            "refId": "B"
+          },
+          {
+            "expr": "histogram_quantile(0.50, rate(resilience_lab_circuit_breaker_request_duration_seconds_bucket{service=\"mongodb\"}[5m]))",
+            "legendFormat": "MongoDB P50",
+            "refId": "C"
+          },
+          {
+            "expr": "histogram_quantile(0.95, rate(resilience_lab_circuit_breaker_request_duration_seconds_bucket{service=\"mongodb\"}[5m]))",
+            "legendFormat": "MongoDB P95",
+            "refId": "D"
+          }
+        ],
+        "fieldConfig": {
+          "defaults": {
+            "color": {
+              "mode": "palette-classic"
+            },
+            "unit": "s",
+            "custom": {
+              "drawStyle": "line",
+              "lineInterpolation": "linear",
+              "lineWidth": 2,
+              "fillOpacity": 10,
+              "gradientMode": "none"
+            }
+          }
+        },
+        "gridPos": {
+          "h": 8,
+          "w": 24,
+          "x": 0,
+          "y": 16
+        },
+        "options": {
+          "legend": {
+            "calcs": ["last", "max"],
+            "displayMode": "table",
+            "placement": "right"
+          },
+          "tooltip": {
+            "mode": "multi",
+            "sort": "desc"
+          }
+        }
+      },
+      {
+        "id": 5,
+        "title": "Circuit Breaker Configuration",
+        "type": "table",
+        "targets": [
+          {
+            "expr": "resilience_lab_circuit_breaker_timeout_seconds",
+            "format": "table",
+            "legendFormat": "",
+            "refId": "A"
+          },
+          {
+            "expr": "resilience_lab_circuit_breaker_error_threshold_percentage",
+            "format": "table",
+            "legendFormat": "",
+            "refId": "B"
+          },
+          {
+            "expr": "resilience_lab_circuit_breaker_reset_timeout_seconds",
+            "format": "table",
+            "legendFormat": "",
+            "refId": "C"
+          }
+        ],
+        "fieldConfig": {
+          "defaults": {
+            "custom": {
+              "align": "auto",
+              "inspect": false
+            },
+            "mappings": [],
+            "thresholds": {
+              "mode": "absolute",
+              "steps": [
+                {
+                  "color": "green",
+                  "value": null
+                }
+              ]
+            }
+          },
+          "overrides": [
+            {
+              "matcher": {
+                "id": "byName",
+                "options": "service"
+              },
+              "properties": [
+                {
+                  "id": "displayName",
+                  "value": "Service"
+                }
+              ]
+            }
+          ]
+        },
+        "gridPos": {
+          "h": 8,
+          "w": 12,
+          "x": 0,
+          "y": 24
+        },
+        "options": {
+          "showHeader": true
+        },
+        "transformations": [
+          {
+            "id": "merge",
+            "options": {
+              "reducers": []
+            }
+          },
+          {
+            "id": "organize",
+            "options": {
+              "excludeByName": {
+                "Time": true,
+                "__name__": true,
+                "instance": true,
+                "job": true
+              },
+              "indexByName": {},
+              "renameByName": {
+                "Value #A": "Timeout (s)",
+                "Value #B": "Error Threshold (%)",
+                "Value #C": "Reset Timeout (s)"
+              }
+            }
+          }
+        ]
+      },
+      {
+        "id": 6,
+        "title": "Fallback Usage",
+        "type": "timeseries",
+        "targets": [
+          {
+            "expr": "rate(resilience_lab_circuit_breaker_fallback_total{service=\"postgres\"}[5m])",
+            "legendFormat": "PostgreSQL Fallbacks/sec",
+            "refId": "A"
+          },
+          {
+            "expr": "rate(resilience_lab_circuit_breaker_fallback_total{service=\"mongodb\"}[5m])",
+            "legendFormat": "MongoDB Fallbacks/sec",
+            "refId": "B"
+          },
+          {
+            "expr": "rate(resilience_lab_circuit_breaker_fallback_total{service=\"redis\"}[5m])",
+            "legendFormat": "Redis Fallbacks/sec",
+            "refId": "C"
+          }
+        ],
+        "fieldConfig": {
+          "defaults": {
+            "color": {
+              "mode": "palette-classic"
+            },
+            "unit": "ops",
+            "custom": {
+              "drawStyle": "line",
+              "lineInterpolation": "linear",
+              "lineWidth": 2,
+              "fillOpacity": 20,
+              "gradientMode": "none"
+            }
+          }
+        },
+        "gridPos": {
+          "h": 8,
+          "w": 12,
+          "x": 12,
+          "y": 24
+        },
+        "options": {
+          "legend": {
+            "calcs": ["last"],
+            "displayMode": "list",
+            "placement": "bottom"
+          },
+          "tooltip": {
+            "mode": "multi",
+            "sort": "desc"
+          }
+        }
+      },
+      {
+        "id": 7,
+        "title": "Request Volume and Circuit Breaker Thresholds",
+        "type": "timeseries",
+        "targets": [
+          {
+            "expr": "rate(resilience_lab_circuit_breaker_requests_total{service=\"postgres\"}[1m])",
+            "legendFormat": "PostgreSQL Requests/min",
+            "refId": "A"
+          },
+          {
+            "expr": "resilience_lab_circuit_breaker_volume_threshold{service=\"postgres\"}",
+            "legendFormat": "PostgreSQL Volume Threshold",
+            "refId": "B"
+          },
+          {
+            "expr": "rate(resilience_lab_circuit_breaker_requests_total{service=\"mongodb\"}[1m])",
+            "legendFormat": "MongoDB Requests/min",
+            "refId": "C"
+          },
+          {
+            "expr": "resilience_lab_circuit_breaker_volume_threshold{service=\"mongodb\"}",
+            "legendFormat": "MongoDB Volume Threshold",
+            "refId": "D"
+          }
+        ],
+        "fieldConfig": {
+          "defaults": {
+            "color": {
+              "mode": "palette-classic"
+            },
+            "unit": "short",
+            "custom": {
+              "drawStyle": "line",
+              "lineInterpolation": "linear",
+              "lineWidth": 2,
+              "fillOpacity": 10,
+              "gradientMode": "none"
+            }
+          },
+          "overrides": [
+            {
+              "matcher": {
+                "id": "byRegexp",
+                "options": ".*Threshold.*"
+              },
+              "properties": [
+                {
+                  "id": "custom.drawStyle",
+                  "value": "line"
+                },
+                {
+                  "id": "custom.lineStyle",
+                  "value": {
+                    "dash": [10, 10],
+                    "fill": "dash"
+                  }
+                }
+              ]
+            }
+          ]
+        },
+        "gridPos": {
+          "h": 8,
+          "w": 24,
+          "x": 0,
+          "y": 32
+        },
+        "options": {
+          "legend": {
+            "calcs": ["last"],
+            "displayMode": "table",
+            "placement": "right"
+          },
+          "tooltip": {
+            "mode": "multi",
+            "sort": "desc"
+          }
+        }
+      }
+    ],
+    "annotations": {
+      "list": [
+        {
+          "builtIn": 1,
+          "datasource": "-- Grafana --",
+          "enable": true,
+          "hide": true,
+          "iconColor": "rgba(0, 211, 255, 1)",
+          "name": "Annotations & Alerts",
+          "type": "dashboard"
+        },
+        {
+          "datasource": "Prometheus",
+          "enable": true,
+          "expr": "increase(resilience_lab_circuit_breaker_trips_total[1m]) > 0",
+          "iconColor": "rgba(255, 96, 96, 1)",
+          "name": "Circuit Breaker Events",
+          "titleFormat": "Circuit Breaker Tripped",
+          "textFormat": "{{service}} circuit breaker tripped"
+        }
+      ]
+    }
+  }
+}
