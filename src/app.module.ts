@@ -1,13 +1,14 @@
-// src/app.module.ts - Resilient Version
-import { Module, OnModuleInit, Logger, OnModuleDestroy } from "@nestjs/common";
+import { Module, MiddlewareConsumer, NestModule } from "@nestjs/common";
 import { ConfigModule, ConfigService } from "@nestjs/config";
 import { TypeOrmModule } from "@nestjs/typeorm";
 import { MongooseModule } from "@nestjs/mongoose";
-import { EventEmitterModule } from "@nestjs/event-emitter";
-import { ScheduleModule } from "@nestjs/schedule";
 import { PrometheusModule } from "@willsoto/nestjs-prometheus";
+import { WinstonModule } from "nest-winston";
+import * as winston from "winston";
 
-// Configurations
+// Configuration
+import { databaseConfig } from "./config/database.config";
+import { cacheConfig } from "./config/cache.config";
 
 // Entities
 import {
@@ -15,210 +16,182 @@ import {
   Order,
   OrderItem,
   InventoryReservation,
-  WorkflowStateEntity,
 } from "./entities/postgres";
 import {
   Product,
   ProductSchema,
+  ProductCategory,
+  ProductCategorySchema,
   InventoryLog,
   InventoryLogSchema,
 } from "./entities/mongo";
 
 // Services
-import {
-  OrderService,
-  ProductService,
-  TemporalService,
-  MetricsService,
-  WorkflowStateService,
-  ResilienceManagerService,
-  HealthMonitorService,
-} from "./services";
+import { OrderService, ProductService, MetricsService } from "./services";
+import { TemporalService } from "./services/temporal.service";
 
 // Controllers
 import {
   OrderController,
   ProductController,
-  TemporalOrderController,
-  ActivityController,
   SystemController,
+  ActivityController,
+  TemporalOrderController,
 } from "./controllers";
 
 // Interceptors
-import { CacheInterceptor } from "@/interceptors/cache.interceptor";
-import { MetricsInterceptor } from "@/interceptors/metrics.interceptor";
-import { databaseConfig } from "@/config/database.config";
-import { cacheConfig } from "@/config/cache.config";
+import { CacheInterceptor } from "./interceptors/cache.interceptor";
+import { MetricsInterceptor } from "./interceptors/metrics.interceptor";
+import { LoggingInterceptor } from "./interceptors/logging.interceptor";
+
+// Middleware
+import { LoggingMiddleware } from "./middleware/logging.middleware";
 
 @Module({
   imports: [
     // Configuration
     ConfigModule.forRoot({
       isGlobal: true,
-      envFilePath: ".env",
       load: [databaseConfig, cacheConfig],
+      envFilePath: [".env.local", ".env"],
+      expandVariables: true,
     }),
 
-    // Event Emitter for inter-service communication
-    EventEmitterModule.forRoot(),
-
-    // Scheduler for periodic tasks
-    ScheduleModule.forRoot(),
+    // Winston Logger
+    WinstonModule.forRoot({
+      transports: [
+        new winston.transports.Console({
+          format: winston.format.combine(
+            winston.format.timestamp(),
+            winston.format.colorize(),
+            winston.format.simple(),
+          ),
+        }),
+      ],
+    }),
 
     // Prometheus metrics
-    PrometheusModule.register(),
+    PrometheusModule.register({
+      path: "/metrics",
+      defaultMetrics: {
+        enabled: true,
+        config: {
+          prefix: "resilience_lab_",
+        },
+      },
+    }),
 
-    // TypeORM with NO RETRIES - Fail fast and continue
+    // PostgreSQL
     TypeOrmModule.forRootAsync({
-      imports: [ConfigModule],
-      useFactory: async (configService: ConfigService) => {
-        const postgresConfig = configService.get("database.postgres");
+      useFactory: (configService: ConfigService) => ({
+        type: "postgres",
+        host: configService.get("database.postgres.host"),
+        port: configService.get("database.postgres.port"),
+        username: configService.get("database.postgres.username"),
+        password: configService.get("database.postgres.password"),
+        database: configService.get("database.postgres.database"),
+        entities: [Customer, Order, OrderItem, InventoryReservation],
+        synchronize: process.env.NODE_ENV === "development",
+        logging:
+          process.env.NODE_ENV === "development"
+            ? ["query", "error"]
+            : ["error"],
+        retryAttempts: 3,
+        retryDelay: 3000,
+        autoLoadEntities: true,
+        keepConnectionAlive: true,
+        extra: {
+          max: 20,
+          idleTimeoutMillis: 30000,
+          connectionTimeoutMillis: 5000,
+        },
+      }),
+      inject: [ConfigService],
+    }),
+
+    // MongoDB
+    MongooseModule.forRootAsync({
+      useFactory: (configService: ConfigService) => {
+        const mongoConfig = configService.get("database.mongo");
+        const uri = `mongodb://${mongoConfig.username}:${mongoConfig.password}@${mongoConfig.host}:${mongoConfig.port}/${mongoConfig.database}?authSource=admin`;
 
         return {
-          type: "postgres",
-          host: postgresConfig.host,
-          port: postgresConfig.port,
-          username: postgresConfig.username,
-          password: postgresConfig.password,
-          database: postgresConfig.database,
-          entities: [
-            Customer,
-            Order,
-            OrderItem,
-            InventoryReservation,
-            WorkflowStateEntity,
-          ],
-          synchronize: false, // Never auto-sync in resilient mode
-          logging: false,
-          retryAttempts: 0, // CRITICAL: No retries at startup
-          retryDelay: 0,
-          autoLoadEntities: true,
-          keepConnectionAlive: false,
-          connectTimeout: 2000, // 2 second timeout
-          acquireTimeout: 2000,
-          timeout: 2000,
-          extra: {
-            connectionTimeoutMillis: 2000,
-            query_timeout: 5000,
-            statement_timeout: 5000,
-            idle_in_transaction_session_timeout: 10000,
+          uri,
+          connectionFactory: (connection) => {
+            connection.on("connected", () =>
+              console.log("✅ MongoDB connected successfully"),
+            );
+            connection.on("error", (error) =>
+              console.error("❌ MongoDB connection error:", error),
+            );
+            connection.on("disconnected", () =>
+              console.log("📴 MongoDB disconnected"),
+            );
+            return connection;
           },
+          retryAttempts: 3,
+          retryDelay: 3000,
+          useNewUrlParser: true,
+          useUnifiedTopology: true,
+          maxPoolSize: mongoConfig.maxPoolSize,
+          minPoolSize: mongoConfig.minPoolSize,
+          serverSelectionTimeoutMS: mongoConfig.serverSelectionTimeoutMS,
+          socketTimeoutMS: mongoConfig.socketTimeoutMS,
+          connectTimeoutMS: mongoConfig.connectTimeoutMS,
+          ssl: mongoConfig.ssl,
+          authSource: mongoConfig.authSource,
         };
       },
       inject: [ConfigService],
     }),
 
-    // TypeORM Feature modules - Only register if we want to use them
-    // These will be conditionally available
+    // TypeORM Feature modules
     TypeOrmModule.forFeature([
       Customer,
       Order,
       OrderItem,
       InventoryReservation,
-      WorkflowStateEntity,
     ]),
-
-    // Mongoose with NO RETRIES - Fail fast and continue
-    MongooseModule.forRootAsync({
-      imports: [ConfigModule],
-      useFactory: async (configService: ConfigService) => {
-        const mongoConfig = configService.get("database.mongo");
-        const uri = `mongodb://${mongoConfig.username}:${mongoConfig.password}@${mongoConfig.host}:${mongoConfig.port}/${mongoConfig.database}?authSource=${mongoConfig.authSource}`;
-
-        return {
-          uri,
-          serverSelectionTimeoutMS: 2000, // 2 second timeout
-          connectTimeoutMS: 2000,
-          socketTimeoutMS: 5000,
-          bufferCommands: false, // Don't buffer when disconnected
-          autoCreate: false,
-          autoIndex: false,
-          retryAttempts: 0, // CRITICAL: No retries
-          retryDelay: 0,
-        };
-      },
-      inject: [ConfigService],
-    }),
 
     // Mongoose Feature modules
     MongooseModule.forFeature([
       { name: Product.name, schema: ProductSchema },
+      { name: ProductCategory.name, schema: ProductCategorySchema },
       { name: InventoryLog.name, schema: InventoryLogSchema },
     ]),
   ],
+
   controllers: [
     OrderController,
     ProductController,
-    TemporalOrderController,
-    ActivityController,
     SystemController,
+    ActivityController,
+    TemporalOrderController,
   ],
+
   providers: [
-    // Core Services
+    // Services
     OrderService,
     ProductService,
-    TemporalService,
     MetricsService,
-    WorkflowStateService,
-    ResilienceManagerService,
-    HealthMonitorService,
+    TemporalService,
 
-    // Interceptors as providers
+    // Interceptors
     CacheInterceptor,
     MetricsInterceptor,
+    LoggingInterceptor,
+  ],
+
+  exports: [
+    OrderService,
+    ProductService,
+    MetricsService,
+    TemporalService,
+    CacheInterceptor,
   ],
 })
-export class AppModule implements OnModuleInit, OnModuleDestroy {
-  private readonly logger = new Logger(AppModule.name);
-
-  async onModuleInit() {
-    this.logger.log("🚀 Starting Resilient Application Module...");
-
-    try {
-      // Initialize with graceful failure handling
-      await this.initializeWithResilience();
-
-      this.logger.log("✅ Application module initialized successfully");
-      this.logger.log(
-        "🛡️ Resilience mode: System will continue operating even if databases are down",
-      );
-    } catch (error) {
-      this.logger.error("❌ Application initialization error:", error.message);
-
-      // DON'T throw - let the app continue in mock/resilient mode
-      this.logger.warn(
-        "⚠️ Continuing in degraded mode - some features may use mock data",
-      );
-    }
-  }
-
-  private async initializeWithResilience() {
-    // Give services a moment to attempt connections
-    await new Promise((resolve) => setTimeout(resolve, 1000));
-
-    // Log the state of various services
-    this.logServiceStates();
-
-    // Initialize mock data if needed
-    await this.initializeMockDataIfNeeded();
-  }
-
-  private logServiceStates() {
-    this.logger.log("📊 Service Status Check:");
-    this.logger.log("  - Redis: Will connect automatically");
-    this.logger.log("  - PostgreSQL: Will be checked by health monitor");
-    this.logger.log("  - MongoDB: Will be checked by health monitor");
-    this.logger.log("  - Temporal: Will connect asynchronously");
-    this.logger.log("  - Mock Data: Available as fallback");
-  }
-
-  private async initializeMockDataIfNeeded() {
-    // The ResilienceManagerService will handle this
-    this.logger.log("🔄 Mock data service ready for fallback scenarios");
-  }
-
-  async onModuleDestroy() {
-    this.logger.log("🔌 Gracefully shutting down application...");
-    // Cleanup will be handled by individual services
+export class AppModule implements NestModule {
+  configure(consumer: MiddlewareConsumer) {
+    consumer.apply(LoggingMiddleware).forRoutes("*");
   }
 }

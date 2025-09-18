@@ -1,4 +1,3 @@
-// src/interceptors/cache.interceptor.ts - Resilient Version
 import {
   Injectable,
   NestInterceptor,
@@ -6,537 +5,789 @@ import {
   CallHandler,
   Logger,
 } from "@nestjs/common";
+import { ConfigService } from "@nestjs/config";
 import { Observable, of } from "rxjs";
 import { tap, catchError } from "rxjs/operators";
-import { ConfigService } from "@nestjs/config";
-import Redis, { Cluster } from "ioredis";
-import { LRUCache } from "lru-cache";
+import { Reflector } from "@nestjs/core";
+import Redis from "ioredis";
+import * as CircuitBreaker from "opossum";
+import { Counter, Histogram, register } from "prom-client";
 
-interface CacheEntry {
-  data: any;
+import { CACHE_CONFIG_KEY, CacheOptions } from "../decorators/cache.decorator";
+import { CircuitBreakerUtil } from "../utils/circuit-breaker.util";
+import { RetryUtil } from "../utils/retry.util";
+import { CacheKeyUtil } from "../utils/cache-key.util";
+
+interface CacheEntry<T = any> {
+  data: T;
   timestamp: number;
   ttl: number;
+  version: string;
+  hits: number;
   tags: string[];
+  compressed?: boolean;
 }
 
-interface CacheHealth {
-  redis: {
-    status: "healthy" | "degraded" | "unhealthy";
-    primaryConnected: boolean;
-    secondaryConnected: boolean;
-    lastError?: string;
-  };
-  localCache: {
-    size: number;
-    maxSize: number;
-    utilizationPercent: number;
-  };
-  metrics: {
-    hits: number;
-    misses: number;
-    errors: number;
-    hitRatio: number;
-  };
-  mode: "full" | "local_only" | "mock";
+interface SingleflightEntry {
+  promise: Promise<any>;
+  timestamp: number;
+  requestCount: number;
 }
+
+interface CacheMetrics {
+  hits: number;
+  misses: number;
+  staleHits: number;
+  errors: number;
+  singleflightHits: number;
+  circuitBreakerTrips: number;
+  totalResponseTime: number;
+  operations: number;
+}
+
+// Prometheus metrics
+const cacheHitsCounter = new Counter({
+  name: "resilience_lab_cache_hits_total",
+  help: "Total number of cache hits",
+  labelNames: ["level", "key_pattern"],
+  registers: [register],
+});
+
+const cacheMissesCounter = new Counter({
+  name: "resilience_lab_cache_misses_total",
+  help: "Total number of cache misses",
+  labelNames: ["key_pattern"],
+  registers: [register],
+});
+
+const cacheOperationDuration = new Histogram({
+  name: "resilience_lab_cache_operation_duration_seconds",
+  help: "Duration of cache operations",
+  labelNames: ["operation", "level"],
+  buckets: [0.001, 0.005, 0.01, 0.05, 0.1, 0.5, 1, 2, 5],
+  registers: [register],
+});
 
 @Injectable()
 export class CacheInterceptor implements NestInterceptor {
   private readonly logger = new Logger(CacheInterceptor.name);
-
-  // Multi-tier cache system
   private redis: Redis | null = null;
-  private redisSecondary: Redis | null = null;
-  private localCache: LRUCache<string, CacheEntry>;
-
-  // Service state
-  private redisConnected = false;
-  private redisSecondaryConnected = false;
-  private lastRedisError: string | null = null;
-  private cacheMode: "full" | "local_only" | "mock" = "local_only";
-
-  // Metrics
-  private metrics = {
+  private readonly localCache = new Map<string, CacheEntry>();
+  private readonly singleflightMap = new Map<string, SingleflightEntry>();
+  private readonly circuitBreakers = new Map<string, CircuitBreaker>();
+  private redisCircuitBreaker: CircuitBreaker | null = null;
+  private readonly metrics: CacheMetrics = {
     hits: 0,
     misses: 0,
+    staleHits: 0,
     errors: 0,
+    singleflightHits: 0,
+    circuitBreakerTrips: 0,
+    totalResponseTime: 0,
     operations: 0,
   };
 
-  // Singleflight pattern - prevent cache stampede
-  private inflightRequests = new Map<string, Promise<any>>();
+  private readonly config: any;
+  private readonly circuitBreakerUtil: CircuitBreakerUtil;
+  private readonly retryUtil: RetryUtil;
+  private readonly cacheKeyUtil: CacheKeyUtil;
+  private isRedisConnected = false;
 
-  constructor(private readonly configService: ConfigService) {
-    this.initializeLocalCache();
-    this.initializeRedisConnections();
+  constructor(
+    private readonly configService: ConfigService,
+    private readonly reflector: Reflector,
+  ) {
+    this.config = this.configService.get("cache") || {
+      local: { maxSize: 1000, ttl: 300, cleanupInterval: 300000 },
+      distributed: { defaultTtl: 600, maxTtl: 3600, keyPrefix: "cache:" },
+      swr: {
+        enabled: true,
+        defaultStaleTime: 900,
+        maxStaleTime: 1800,
+        backgroundRevalidation: true,
+      },
+      singleflight: { enabled: true, timeout: 30000, cleanupInterval: 60000 },
+      circuitBreaker: {
+        enabled: true,
+        timeout: 5000,
+        errorThresholdPercentage: 50,
+        resetTimeout: 30000,
+        requestVolumeThreshold: 10,
+        services: {},
+      },
+      retry: {
+        enabled: true,
+        maxAttempts: 3,
+        baseDelay: 1000,
+        maxDelay: 10000,
+        jitter: true,
+        jitterType: "full",
+        backoffCoefficient: 2,
+        operations: {},
+      },
+      metrics: { enabled: true, logInterval: 30000 },
+      performance: {
+        compressionEnabled: false,
+        compressionThreshold: 1024,
+        maxValueSize: 1048576,
+      },
+    };
+
+    this.circuitBreakerUtil = new CircuitBreakerUtil(
+      this.config.circuitBreaker,
+    );
+    this.retryUtil = new RetryUtil(this.config.retry);
+    this.cacheKeyUtil = new CacheKeyUtil();
+
+    this.initializeRedis();
+    this.setupCleanupTasks();
+    this.setupMetricsLogging();
   }
 
-  private initializeLocalCache() {
-    const maxSize = this.configService.get("cache.local.maxSize", 1000);
+  private initializeRedis() {
+    const redisHost = this.configService.get("REDIS_HOST") || "localhost";
+    const redisPort = this.configService.get("REDIS_PORT") || 6379;
 
-    this.localCache = new LRUCache<string, CacheEntry>({
-      max: maxSize,
-      ttl: 1000 * 60 * 15, // 15 minutes default TTL
-      allowStale: true,
-      updateAgeOnGet: true,
-      updateAgeOnHas: false,
-    });
-
-    this.logger.log(`✅ Local cache initialized with max size: ${maxSize}`);
-  }
-
-  private initializeRedisConnections() {
-    // Initialize primary Redis with resilience
-    this.initializePrimaryRedis();
-
-    // Initialize secondary Redis if configured
-    const secondaryHost = this.configService.get("REDIS_SECONDARY_HOST");
-    if (secondaryHost) {
-      this.initializeSecondaryRedis();
-    }
-  }
-
-  private async initializePrimaryRedis() {
     try {
-      const redisHost = this.configService.get("REDIS_HOST", "localhost");
-      const redisPort = this.configService.get("REDIS_PORT", 6379);
-      const redisPassword = this.configService.get("REDIS_PASSWORD");
-
+      // Create Redis client with single host
       this.redis = new Redis({
         host: redisHost,
         port: redisPort,
-        password: redisPassword,
+        password: this.configService.get("REDIS_PASSWORD"),
+        db: this.configService.get("REDIS_DB") || 0,
         retryStrategy: (times) => {
-          if (times > 3) return null; // Stop retrying after 3 attempts
-          return Math.min(times * 100, 3000);
+          const delay = Math.min(times * 50, 2000);
+          this.logger.debug(`Redis retry attempt ${times}, delay: ${delay}ms`);
+          return delay;
         },
-        maxRetriesPerRequest: 2,
-        lazyConnect: true,
+        maxRetriesPerRequest: 3,
         enableOfflineQueue: false,
-        connectTimeout: 3000,
-        commandTimeout: 2000,
+        connectTimeout: 5000,
+        keyPrefix: this.config.distributed.keyPrefix,
+        lazyConnect: false,
       });
 
-      // Event handlers
+      // Setup Redis event handlers
+      this.redis.on("error", (err) => {
+        this.logger.error("Redis error:", err.message);
+        this.isRedisConnected = false;
+        this.metrics.errors++;
+      });
+
+      this.redis.on("ready", () => {
+        this.logger.log("✅ Redis connected and ready");
+        this.isRedisConnected = true;
+      });
+
       this.redis.on("connect", () => {
-        this.redisConnected = true;
-        this.lastRedisError = null;
-        this.updateCacheMode();
-        this.logger.log("✅ Redis primary connected");
-      });
-
-      this.redis.on("error", (error) => {
-        this.redisConnected = false;
-        this.lastRedisError = error.message;
-        this.updateCacheMode();
-        this.logger.debug(`Redis primary error: ${error.message}`);
+        this.logger.log("🔗 Redis connected");
+        this.isRedisConnected = true;
       });
 
       this.redis.on("close", () => {
-        this.redisConnected = false;
-        this.updateCacheMode();
-        this.logger.debug("Redis primary connection closed");
+        this.logger.warn("🔴 Redis connection closed");
+        this.isRedisConnected = false;
       });
 
-      // Try to connect
-      await this.redis.connect().catch((error) => {
-        this.logger.warn(`Redis primary connection failed: ${error.message}`);
-        this.redis = null;
+      this.redis.on("reconnecting", () => {
+        this.logger.debug("🔄 Redis reconnecting...");
       });
-    } catch (error) {
-      this.logger.warn(`Failed to initialize primary Redis: ${error.message}`);
-      this.redis = null;
-    }
-  }
 
-  private async initializeSecondaryRedis() {
-    try {
-      const secondaryHost = this.configService.get("REDIS_SECONDARY_HOST");
-      const secondaryPort = this.configService.get(
-        "REDIS_SECONDARY_PORT",
-        6380,
-      );
-      const redisPassword = this.configService.get("REDIS_PASSWORD");
-
-      this.redisSecondary = new Redis({
-        host: secondaryHost,
-        port: secondaryPort,
-        password: redisPassword,
-        retryStrategy: (times) => {
-          if (times > 2) return null;
-          return Math.min(times * 200, 5000);
+      // Create circuit breaker for Redis operations
+      this.redisCircuitBreaker = this.circuitBreakerUtil.createCircuitBreaker(
+        async () => {
+          if (!this.redis) throw new Error("Redis not initialized");
+          await this.redis.ping();
+          return true;
         },
-        maxRetriesPerRequest: 1,
-        lazyConnect: true,
-        enableOfflineQueue: false,
-        connectTimeout: 3000,
-      });
-
-      this.redisSecondary.on("connect", () => {
-        this.redisSecondaryConnected = true;
-        this.updateCacheMode();
-        this.logger.log("✅ Redis secondary connected");
-      });
-
-      this.redisSecondary.on("error", (error) => {
-        this.redisSecondaryConnected = false;
-        this.logger.debug(`Redis secondary error: ${error.message}`);
-      });
-
-      await this.redisSecondary.connect().catch(() => {
-        this.redisSecondary = null;
-      });
-    } catch (error) {
-      this.logger.warn(
-        `Secondary Redis initialization failed: ${error.message}`,
+        "redis-cache",
+        {
+          onOpen: () => {
+            this.logger.warn("🔴 Redis circuit breaker OPEN");
+            this.metrics.circuitBreakerTrips++;
+            this.isRedisConnected = false;
+          },
+          onHalfOpen: () => {
+            this.logger.log("🟡 Redis circuit breaker HALF-OPEN");
+          },
+          onClose: () => {
+            this.logger.log("🟢 Redis circuit breaker CLOSED");
+            this.isRedisConnected = true;
+          },
+        },
       );
-      this.redisSecondary = null;
+    } catch (error) {
+      this.logger.error("Failed to initialize Redis:", error);
+      this.redis = null;
+      this.isRedisConnected = false;
     }
   }
 
-  private updateCacheMode() {
-    if (this.redisConnected || this.redisSecondaryConnected) {
-      this.cacheMode = "full";
-    } else {
-      this.cacheMode = "local_only";
-    }
-  }
+  intercept(context: ExecutionContext, next: CallHandler): Observable<any> {
+    const cacheOptions = this.reflector.get<CacheOptions>(
+      CACHE_CONFIG_KEY,
+      context.getHandler(),
+    );
 
-  async intercept(
-    context: ExecutionContext,
-    next: CallHandler,
-  ): Promise<Observable<any>> {
-    const request = context.switchToHttp().getRequest();
-    const handler = context.getHandler();
-
-    // Check if caching is enabled for this endpoint
-    const cacheOptions = Reflect.getMetadata("cache:config", handler);
-    if (!cacheOptions?.enabled) {
+    if (!cacheOptions || !cacheOptions.enabled) {
       return next.handle();
     }
 
-    const cacheKey = this.generateCacheKey(request, cacheOptions);
+    const request = context.switchToHttp().getRequest();
+    const cacheKey = this.cacheKeyUtil.generateKey(request, cacheOptions);
+    const startTime = process.hrtime.bigint();
 
-    // Try to get from cache
-    const cachedData = await this.getFromCache(cacheKey);
-    if (cachedData) {
-      this.metrics.hits++;
-      return of(cachedData);
-    }
-
-    this.metrics.misses++;
-
-    // Singleflight pattern - prevent multiple identical requests
-    if (this.inflightRequests.has(cacheKey)) {
-      return new Observable((subscriber) => {
-        this.inflightRequests
-          .get(cacheKey)!
-          .then((result) => {
-            subscriber.next(result);
-            subscriber.complete();
-          })
-          .catch((error) => subscriber.error(error));
-      });
-    }
-
-    // Execute request and cache result
-    const requestPromise = next.handle().toPromise();
-    this.inflightRequests.set(cacheKey, requestPromise);
-
-    return next.handle().pipe(
-      tap(async (data) => {
-        // Remove from inflight
-        this.inflightRequests.delete(cacheKey);
-
-        // Cache the result
-        await this.setInCache(cacheKey, data, cacheOptions);
-      }),
-      catchError(async (error) => {
-        // Remove from inflight on error
-        this.inflightRequests.delete(cacheKey);
-
-        // Check if we have stale data to serve
-        const staleData = await this.getStaleFromCache(cacheKey);
-        if (staleData) {
-          this.logger.warn(`Serving stale data due to error: ${error.message}`);
-          return of(staleData);
-        }
-
-        // If no stale data and we're in mock mode, return mock response
-        if (this.cacheMode === "mock") {
-          return of(this.generateMockResponse(request));
-        }
-
-        throw error;
-      }),
-    );
+    return new Observable((observer) => {
+      this.getOrLoad(
+        cacheKey,
+        () => this.executeWithResilience(next, cacheOptions),
+        cacheOptions,
+      )
+        .then((result) => {
+          const duration = Number(process.hrtime.bigint() - startTime) / 1e9;
+          this.recordMetrics(true, duration, cacheOptions);
+          observer.next(result);
+          observer.complete();
+        })
+        .catch((error) => {
+          const duration = Number(process.hrtime.bigint() - startTime) / 1e9;
+          this.recordMetrics(false, duration, cacheOptions);
+          observer.error(error);
+        });
+    });
   }
 
-  private generateCacheKey(request: any, options: any): string {
-    if (options.keyGenerator) {
-      return options.keyGenerator(request);
-    }
+  private async getOrLoad<T>(
+    key: string,
+    loader: () => Promise<T>,
+    options: CacheOptions,
+  ): Promise<T> {
+    const timer = cacheOperationDuration.startTimer({
+      operation: "get_or_load",
+      level: "combined",
+    });
 
-    const url = request.url;
-    const method = request.method;
-    const query = JSON.stringify(request.query || {});
-    const userId = request.user?.id || "anonymous";
-
-    return `cache:${method}:${url}:${query}:${userId}`;
-  }
-
-  private async getFromCache(key: string): Promise<any> {
     try {
-      // 1. Try local cache first (fastest)
+      // 1. Check local cache (L1)
       const localEntry = this.localCache.get(key);
-      if (localEntry && !this.isExpired(localEntry)) {
+      const now = Date.now();
+
+      if (localEntry && this.isValidEntry(localEntry, now, options)) {
+        this.metrics.hits++;
+        localEntry.hits++;
+        cacheHitsCounter.inc({
+          level: "local",
+          key_pattern: this.getKeyPattern(key),
+        });
+        this.logger.debug(`🎯 Cache L1 hit: ${key}`);
+        timer({ level: "local" });
         return localEntry.data;
       }
 
-      // 2. Try primary Redis
-      if (this.redis && this.redisConnected) {
-        const redisData = await this.redis.get(key);
-        if (redisData) {
-          const parsed = JSON.parse(redisData);
+      // 2. Check if stale but usable (SWR)
+      if (
+        localEntry &&
+        options.staleWhileRevalidate &&
+        this.isStaleButUsable(localEntry, now, options)
+      ) {
+        this.metrics.staleHits++;
+        cacheHitsCounter.inc({
+          level: "local_stale",
+          key_pattern: this.getKeyPattern(key),
+        });
+        this.logger.debug(`🔄 Serving stale data for: ${key}`);
 
-          // Update local cache
-          this.localCache.set(key, parsed);
-          return parsed.data;
-        }
+        // Background revalidation
+        this.revalidateInBackground(key, loader, options).catch((err) => {
+          this.logger.warn(`Background revalidation failed for ${key}:`, err);
+        });
+
+        timer({ level: "local_stale" });
+        return localEntry.data;
       }
 
-      // 3. Try secondary Redis
-      if (this.redisSecondary && this.redisSecondaryConnected) {
-        const redisData = await this.redisSecondary.get(key);
-        if (redisData) {
-          const parsed = JSON.parse(redisData);
+      // 3. Singleflight check
+      const existingSingleflight = this.singleflightMap.get(key);
+      if (
+        existingSingleflight &&
+        now - existingSingleflight.timestamp < this.config.singleflight.timeout
+      ) {
+        this.metrics.singleflightHits++;
+        existingSingleflight.requestCount++;
+        this.logger.debug(
+          `⚡ Singleflight hit: ${key} (${existingSingleflight.requestCount} requests)`,
+        );
+        timer({ level: "singleflight" });
+        return existingSingleflight.promise;
+      }
 
-          // Update local cache and primary Redis if available
-          this.localCache.set(key, parsed);
-          if (this.redis && this.redisConnected) {
-            this.redis.setex(key, parsed.ttl, redisData).catch(() => {});
+      // 4. Check Redis (L2) if connected
+      if (this.isRedisConnected && this.redis) {
+        try {
+          const redisData = await this.getFromRedisWithCircuitBreaker(key);
+
+          if (redisData && this.isValidEntry(redisData, now, options)) {
+            this.metrics.hits++;
+            cacheHitsCounter.inc({
+              level: "distributed",
+              key_pattern: this.getKeyPattern(key),
+            });
+            this.logger.debug(`🌐 Cache L2 (Redis) hit: ${key}`);
+
+            // Update local cache
+            this.localCache.set(key, redisData);
+            timer({ level: "distributed" });
+            return redisData.data;
           }
-          return parsed.data;
+
+          // Check if Redis data is stale but usable
+          if (
+            redisData &&
+            options.staleWhileRevalidate &&
+            this.isStaleButUsable(redisData, now, options)
+          ) {
+            this.metrics.staleHits++;
+            cacheHitsCounter.inc({
+              level: "distributed_stale",
+              key_pattern: this.getKeyPattern(key),
+            });
+            this.logger.debug(`🔄 Serving stale data from Redis: ${key}`);
+
+            // Update local cache with stale data
+            this.localCache.set(key, redisData);
+
+            // Background revalidation
+            this.revalidateInBackground(key, loader, options).catch((err) => {
+              this.logger.warn(
+                `Background revalidation failed for ${key}:`,
+                err,
+              );
+            });
+
+            timer({ level: "distributed_stale" });
+            return redisData.data;
+          }
+        } catch (error) {
+          this.logger.debug(
+            `Redis unavailable for key ${key}, using local cache only`,
+          );
         }
       }
 
-      // 4. Check if we have expired local data we can use (stale-while-revalidate)
-      if (localEntry) {
-        const staleTime = localEntry.timestamp + localEntry.ttl * 1000 + 300000; // 5 minutes stale
-        if (Date.now() < staleTime) {
-          return localEntry.data;
-        }
+      // 5. Cache miss - load data with singleflight
+      this.metrics.misses++;
+      cacheMissesCounter.inc({ key_pattern: this.getKeyPattern(key) });
+
+      const loadPromise = this.loadAndCache(key, loader, options);
+
+      // Register singleflight
+      this.singleflightMap.set(key, {
+        promise: loadPromise,
+        timestamp: now,
+        requestCount: 1,
+      });
+
+      try {
+        const result = await loadPromise;
+        this.singleflightMap.delete(key);
+        timer({ level: "miss" });
+        return result;
+      } catch (error) {
+        this.singleflightMap.delete(key);
+        throw error;
       }
-
-      return null;
-    } catch (error) {
-      this.metrics.errors++;
-      this.logger.debug(`Cache get error for key ${key}: ${error.message}`);
-
-      // Try to return stale data on error
-      const localEntry = this.localCache.get(key);
-      return localEntry ? localEntry.data : null;
+    } finally {
+      timer();
     }
   }
 
-  private async getStaleFromCache(key: string): Promise<any> {
-    const localEntry = this.localCache.get(key);
-    return localEntry ? localEntry.data : null;
-  }
-
-  private async setInCache(
+  private async getFromRedisWithCircuitBreaker(
     key: string,
-    data: any,
-    options: any,
-  ): Promise<void> {
-    const ttl = options.ttl || 300; // 5 minutes default
-    const entry: CacheEntry = {
-      data,
-      timestamp: Date.now(),
-      ttl,
-      tags: options.tags || [],
-    };
+  ): Promise<CacheEntry | null> {
+    if (!this.redisCircuitBreaker || !this.redis) {
+      return null;
+    }
 
     try {
-      // Always store in local cache
+      return await this.retryUtil.executeWithRetry(
+        async () => {
+          const data = await this.redis!.get(key);
+          if (!data) return null;
+          return JSON.parse(data);
+        },
+        "redis-get",
+        {
+          maxAttempts: 2,
+          baseDelay: 100,
+          maxDelay: 500,
+        },
+      );
+    } catch (error) {
+      this.logger.debug(`Redis GET failed for ${key}:`, error.message);
+      return null;
+    }
+  }
+
+  private async setInRedisWithCircuitBreaker(
+    key: string,
+    entry: CacheEntry,
+    ttl: number,
+  ): Promise<void> {
+    if (!this.isRedisConnected || !this.redis) {
+      return;
+    }
+
+    try {
+      await this.retryUtil.executeWithRetry(
+        async () => {
+          const serialized = JSON.stringify(entry);
+          await this.redis!.setex(key, ttl, serialized);
+        },
+        "redis-set",
+        {
+          maxAttempts: 2,
+          baseDelay: 100,
+          maxDelay: 500,
+        },
+      );
+    } catch (error) {
+      this.logger.debug(`Redis SET failed for ${key}:`, error.message);
+    }
+  }
+
+  private async loadAndCache<T>(
+    key: string,
+    loader: () => Promise<T>,
+    options: CacheOptions,
+  ): Promise<T> {
+    const timer = cacheOperationDuration.startTimer({
+      operation: "load_and_cache",
+      level: "source",
+    });
+
+    try {
+      this.logger.debug(`📥 Loading data for key: ${key}`);
+      const data = await loader();
+
+      const entry: CacheEntry<T> = {
+        data,
+        timestamp: Date.now(),
+        ttl: options.ttl || this.config.distributed.defaultTtl,
+        version: "1.0",
+        hits: 1,
+        tags: options.tags || [],
+        compressed: false,
+      };
+
+      // Save to local cache
       this.localCache.set(key, entry);
 
-      // Try to store in Redis
-      const serialized = JSON.stringify(entry);
+      // Save to Redis if available
+      const totalTtl = entry.ttl + (options.staleWhileRevalidate || 0);
+      await this.setInRedisWithCircuitBreaker(key, entry, totalTtl);
 
-      if (this.redis && this.redisConnected) {
-        await this.redis.setex(key, ttl, serialized);
-
-        // Store tags for invalidation
-        if (entry.tags.length > 0) {
-          const pipeline = this.redis.pipeline();
-          entry.tags.forEach((tag) => {
-            pipeline.sadd(`tag:${tag}`, key);
-            pipeline.expire(`tag:${tag}`, ttl + 300); // Tags live longer
-          });
-          pipeline.exec().catch(() => {});
-        }
-      }
-
-      // Also try secondary Redis
-      if (this.redisSecondary && this.redisSecondaryConnected) {
-        this.redisSecondary.setex(key, ttl, serialized).catch(() => {});
-      }
+      timer();
+      return data;
     } catch (error) {
-      this.metrics.errors++;
-      this.logger.debug(`Cache set error for key ${key}: ${error.message}`);
+      this.logger.error(`Failed to load data for key ${key}:`, error);
+      throw error;
     }
   }
 
-  private isExpired(entry: CacheEntry): boolean {
-    return Date.now() > entry.timestamp + entry.ttl * 1000;
-  }
-
-  private generateMockResponse(request: any): any {
-    const path = request.route?.path || request.url;
-
-    // Generate appropriate mock based on endpoint
-    if (path.includes("orders")) {
-      return {
-        success: true,
-        data: {
-          id: "mock-order-" + Date.now(),
-          status: "mock",
-          amount: 100.0,
-          items: [],
-        },
-        message: "Mock response - all services unavailable",
-        cached: false,
-        mock: true,
-      };
-    }
-
-    if (path.includes("products")) {
-      return {
-        success: true,
-        data: [
-          {
-            id: "mock-product-1",
-            name: "Mock Product",
-            price: 50.0,
-            category: "mock",
-            inStock: true,
-          },
-        ],
-        pagination: { page: 1, limit: 20, total: 1 },
-        message: "Mock response - catalog service unavailable",
-        cached: false,
-        mock: true,
-      };
-    }
-
-    // Generic mock response
-    return {
-      success: true,
-      data: null,
-      message: "Mock response - services unavailable",
-      cached: false,
-      mock: true,
-      timestamp: new Date().toISOString(),
-    };
-  }
-
-  // Public methods for cache management
-  async invalidateByTag(tag: string): Promise<void> {
+  private async revalidateInBackground<T>(
+    key: string,
+    loader: () => Promise<T>,
+    options: CacheOptions,
+  ) {
     try {
-      if (this.redis && this.redisConnected) {
-        const keys = await this.redis.smembers(`tag:${tag}`);
-        if (keys.length > 0) {
-          const pipeline = this.redis.pipeline();
-          keys.forEach((key) => pipeline.del(key));
-          pipeline.del(`tag:${tag}`);
-          await pipeline.exec();
-        }
-      }
+      this.logger.debug(`🔄 Background revalidation for: ${key}`);
+      const data = await loader();
 
-      // Also clear from local cache by checking tags
-      for (const [key, entry] of this.localCache) {
-        if (entry.tags.includes(tag)) {
-          this.localCache.delete(key);
-        }
-      }
+      const entry: CacheEntry<T> = {
+        data,
+        timestamp: Date.now(),
+        ttl: options.ttl || this.config.distributed.defaultTtl,
+        version: "1.0",
+        hits: 1,
+        tags: options.tags || [],
+        compressed: false,
+      };
 
-      this.logger.log(`Cache invalidated for tag: ${tag}`);
+      this.localCache.set(key, entry);
+
+      const totalTtl = entry.ttl + (options.staleWhileRevalidate || 0);
+      await this.setInRedisWithCircuitBreaker(key, entry, totalTtl);
+
+      this.logger.debug(`✅ Background revalidation completed for: ${key}`);
     } catch (error) {
-      this.logger.error(
-        `Failed to invalidate cache tag ${tag}: ${error.message}`,
+      this.logger.warn(`❌ Background revalidation failed for ${key}:`, error);
+      this.metrics.errors++;
+    }
+  }
+
+  private async executeWithResilience<T>(
+    next: CallHandler,
+    options: CacheOptions,
+  ): Promise<T> {
+    return this.retryUtil.executeWithRetry(
+      () => next.handle().toPromise(),
+      "cache-operation",
+      {
+        maxAttempts: 3,
+        baseDelay: 100,
+        maxDelay: 1000,
+        jitter: true,
+        jitterType: "full",
+      },
+    );
+  }
+
+  private isValidEntry(
+    entry: CacheEntry,
+    now: number,
+    options: CacheOptions,
+  ): boolean {
+    const age = (now - entry.timestamp) / 1000;
+    return age < entry.ttl;
+  }
+
+  private isStaleButUsable(
+    entry: CacheEntry,
+    now: number,
+    options: CacheOptions,
+  ): boolean {
+    const age = (now - entry.timestamp) / 1000;
+    const maxStaleAge = entry.ttl + (options.staleWhileRevalidate || 0);
+    return age >= entry.ttl && age < maxStaleAge;
+  }
+
+  private getKeyPattern(key: string): string {
+    return key.split(":")[0] || "unknown";
+  }
+
+  private recordMetrics(
+    success: boolean,
+    duration: number,
+    options: CacheOptions,
+  ) {
+    this.metrics.operations++;
+    this.metrics.totalResponseTime += duration;
+
+    if (!success) {
+      this.metrics.errors++;
+    }
+  }
+
+  private setupCleanupTasks() {
+    // Local cache cleanup every 5 minutes
+    setInterval(() => {
+      this.cleanupLocalCache();
+    }, this.config.local.cleanupInterval);
+
+    // Singleflight cleanup every minute
+    setInterval(() => {
+      this.cleanupSingleflight();
+    }, this.config.singleflight.cleanupInterval);
+  }
+
+  private setupMetricsLogging() {
+    if (this.config.metrics.enabled) {
+      setInterval(() => {
+        this.logMetrics();
+      }, this.config.metrics.logInterval);
+    }
+  }
+
+  private cleanupLocalCache(): void {
+    const maxSize = this.config.local.maxSize;
+
+    if (this.localCache.size <= maxSize) {
+      return;
+    }
+
+    const now = Date.now();
+    const entries = Array.from(this.localCache.entries())
+      .map(([key, entry]) => ({
+        key,
+        entry,
+        score: this.calculateLRUScore(entry, now),
+      }))
+      .sort((a, b) => a.score - b.score);
+
+    const toRemove = entries.slice(0, this.localCache.size - maxSize);
+    toRemove.forEach(({ key }) => this.localCache.delete(key));
+
+    if (toRemove.length > 0) {
+      this.logger.debug(
+        `🧹 Cleaned up ${toRemove.length} entries from local cache`,
       );
     }
+  }
+
+  private calculateLRUScore(entry: CacheEntry, now: number): number {
+    const age = now - entry.timestamp;
+    const hitRatio = entry.hits / Math.max(1, entry.hits);
+    return age / (hitRatio * 1000);
+  }
+
+  private cleanupSingleflight(): void {
+    const now = Date.now();
+    const expiredKeys: string[] = [];
+
+    this.singleflightMap.forEach((entry, key) => {
+      if (now - entry.timestamp > this.config.singleflight.timeout) {
+        expiredKeys.push(key);
+      }
+    });
+
+    expiredKeys.forEach((key) => this.singleflightMap.delete(key));
+
+    if (expiredKeys.length > 0) {
+      this.logger.debug(
+        `🧹 Cleaned up ${expiredKeys.length} expired singleflight entries`,
+      );
+    }
+  }
+
+  private logMetrics(): void {
+    const totalRequests = this.metrics.hits + this.metrics.misses;
+    const hitRatio =
+      totalRequests > 0
+        ? ((this.metrics.hits / totalRequests) * 100).toFixed(2)
+        : "0";
+    const avgResponseTime =
+      this.metrics.operations > 0
+        ? (
+            (this.metrics.totalResponseTime / this.metrics.operations) *
+            1000
+          ).toFixed(2)
+        : "0";
+
+    this.logger.log(
+      `📊 Cache Metrics - ` +
+        `Hit Ratio: ${hitRatio}%, ` +
+        `Hits: ${this.metrics.hits}, ` +
+        `Misses: ${this.metrics.misses}, ` +
+        `Stale Hits: ${this.metrics.staleHits}, ` +
+        `Singleflight Hits: ${this.metrics.singleflightHits}, ` +
+        `CB Trips: ${this.metrics.circuitBreakerTrips}, ` +
+        `Errors: ${this.metrics.errors}, ` +
+        `Avg Response: ${avgResponseTime}ms, ` +
+        `Local Cache Size: ${this.localCache.size}, ` +
+        `Singleflight Active: ${this.singleflightMap.size}, ` +
+        `Redis Connected: ${this.isRedisConnected}`,
+    );
+  }
+
+  // ===== PUBLIC METHODS FOR MANAGEMENT =====
+
+  async invalidateByTag(tag: string): Promise<void> {
+    try {
+      // Clear from local cache
+      let clearedCount = 0;
+      this.localCache.forEach((entry, key) => {
+        if (entry.tags && entry.tags.includes(tag)) {
+          this.localCache.delete(key);
+          clearedCount++;
+        }
+      });
+
+      this.logger.log(`🗑️ Invalidated ${clearedCount} keys for tag: ${tag}`);
+    } catch (error) {
+      this.logger.error(`Error invalidating tag ${tag}:`, error);
+      this.metrics.errors++;
+      throw error;
+    }
+  }
+
+  async invalidateKey(key: string): Promise<void> {
+    try {
+      this.localCache.delete(key);
+
+      if (this.isRedisConnected && this.redis) {
+        await this.redis.del(key);
+      }
+
+      this.logger.debug(`🗑️ Invalidated key: ${key}`);
+    } catch (error) {
+      this.logger.error(`Error invalidating key ${key}:`, error);
+      this.metrics.errors++;
+      throw error;
+    }
+  }
+
+  getMetrics() {
+    const totalRequests = this.metrics.hits + this.metrics.misses;
+    const hitRatio = totalRequests > 0 ? this.metrics.hits / totalRequests : 0;
+    const avgResponseTime =
+      this.metrics.operations > 0
+        ? this.metrics.totalResponseTime / this.metrics.operations
+        : 0;
+
+    return {
+      ...this.metrics,
+      hitRatio: hitRatio * 100,
+      avgResponseTime: avgResponseTime * 1000, // Convert to ms
+      localCacheSize: this.localCache.size,
+      singleflightActive: this.singleflightMap.size,
+      redisConnected: this.isRedisConnected,
+    };
   }
 
   async clearAllCache(): Promise<void> {
     try {
-      // Clear local cache
       this.localCache.clear();
 
-      // Clear Redis
-      if (this.redis && this.redisConnected) {
+      if (this.isRedisConnected && this.redis) {
         await this.redis.flushdb();
       }
 
-      if (this.redisSecondary && this.redisSecondaryConnected) {
-        await this.redisSecondary.flushdb();
-      }
-
-      this.logger.log("All cache cleared");
+      this.logger.log("🧹 All cache cleared");
     } catch (error) {
-      this.logger.error(`Failed to clear all cache: ${error.message}`);
+      this.logger.error("Error clearing all cache:", error);
+      throw error;
     }
   }
 
-  getHealth(): CacheHealth {
-    const localCacheSize = this.localCache.size;
-    const maxSize = this.localCache.max || 1000;
+  async getHealth(): Promise<any> {
+    try {
+      let redisStatus = { status: "unavailable" };
 
-    return {
-      redis: {
-        status: this.redisConnected
-          ? "healthy"
-          : this.redisSecondaryConnected
-            ? "degraded"
-            : "unhealthy",
-        primaryConnected: this.redisConnected,
-        secondaryConnected: this.redisSecondaryConnected,
-        lastError: this.lastRedisError,
-      },
-      localCache: {
-        size: localCacheSize,
-        maxSize,
-        utilizationPercent: Math.round((localCacheSize / maxSize) * 100),
-      },
-      metrics: {
-        ...this.metrics,
-        hitRatio:
-          this.metrics.operations > 0
-            ? Math.round(
-                (this.metrics.hits /
-                  (this.metrics.hits + this.metrics.misses)) *
-                  100,
-              )
-            : 0,
-      },
-      mode: this.cacheMode,
-    };
-  }
+      if (this.redis) {
+        try {
+          await this.redis.ping();
+          redisStatus = { status: "healthy" };
+        } catch (error) {
+          redisStatus = {
+            status: "unhealthy" as any,
+            error: error?.message ?? "Connection failed",
+          } as any;
+        }
+      }
 
-  getMetrics() {
-    return {
-      ...this.metrics,
-      hitRatio:
-        this.metrics.operations > 0
-          ? Math.round(
-              (this.metrics.hits / (this.metrics.hits + this.metrics.misses)) *
-                100,
-            )
-          : 0,
-      localCacheSize: this.localCache.size,
-      mode: this.cacheMode,
-      timestamp: new Date().toISOString(),
-    };
+      return {
+        redis: redisStatus,
+        localCache: {
+          size: this.localCache.size,
+          maxSize: this.config.local.maxSize,
+          utilizationPercent: (
+            (this.localCache.size / this.config.local.maxSize) *
+            100
+          ).toFixed(2),
+        },
+        metrics: this.getMetrics(),
+      };
+    } catch (error) {
+      return {
+        redis: {
+          status: "unhealthy",
+          error: error?.message ?? "error",
+        },
+        localCache: {
+          size: this.localCache.size,
+          maxSize: this.config.local.maxSize,
+        },
+      };
+    }
   }
 }

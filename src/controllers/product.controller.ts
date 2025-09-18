@@ -131,10 +131,10 @@ export class ProductController {
   ) {
     try {
       const limitNum = Math.min(50, Math.max(1, parseInt(limit)));
-      const products = []; /*await this.productService.getFeaturedProducts(
+      const products = await this.productService.getFeaturedProducts(
         category,
         limitNum,
-      );*/
+      );
 
       return {
         success: true,
@@ -167,8 +167,8 @@ export class ProductController {
   async getLowStockProducts(@Query("threshold") threshold: string = "10") {
     try {
       const thresholdNum = Math.max(1, parseInt(threshold));
-      const products = [];
-      //await this.productService.getLowStockProducts(thresholdNum);
+      const products =
+        await this.productService.getLowStockProducts(thresholdNum);
 
       return {
         success: true,
@@ -212,10 +212,10 @@ export class ProductController {
       }
 
       const limitNum = Math.min(20, Math.max(1, parseInt(limit)));
-      const suggestions = []; /*await this.productService.getSearchSuggestions(
+      const suggestions = await this.productService.getSearchSuggestions(
         query,
         limitNum,
-      );*/
+      );
 
       return {
         success: true,
@@ -261,12 +261,11 @@ export class ProductController {
         ? (product as any)._id.toString()
         : (product as any).id || id;
 
-      const relatedProducts =
-        []; /*await this.productService.getRelatedProducts(
+      const relatedProducts = await this.productService.getRelatedProducts(
         product.category,
         productId,
         4,
-      );*/
+      );
 
       return {
         success: true,
@@ -369,12 +368,12 @@ export class ProductController {
     try {
       const { quantity, orderId, reason = "Manual release" } = releaseDto;
 
-      const result = []; /*await this.productService.releaseStock(
+      const result = await this.productService.releaseStock(
         productId,
         quantity,
         orderId,
         reason,
-      );*/
+      );
 
       return {
         success: true,

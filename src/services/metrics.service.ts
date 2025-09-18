@@ -115,6 +115,8 @@ export class MetricsService {
     this.createGauge("nodejs_memory_usage_bytes", "Node.js memory usage", [
       "type",
     ]);
+    this.createGauge("nodejs_active_handles", "Active handles");
+    this.createGauge("nodejs_active_requests", "Active requests");
     this.createGauge("service_status", "Service health status", ["service"]);
     this.createHistogram(
       "service_check_latency",

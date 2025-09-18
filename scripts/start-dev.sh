@@ -46,7 +46,6 @@ print_status "Starting services in development mode..."
 # Start infrastructure first
 print_status "Starting infrastructure services..."
 docker-compose up -d postgres mongo redis
-docker-compose up -d postgres mongo redis redis-secondary
 
 # Wait for services to initialize
 print_status "Waiting for databases to initialize..."
@@ -75,13 +74,6 @@ until docker-compose exec -T redis redis-cli ping | grep -q PONG; do
     sleep 2
 done
 print_success "Redis is ready!"
-
-print_status "Checking Secondary Redis..."
-until docker-compose exec -T redis-secondary redis-cli ping | grep -q PONG; do
-    print_warning "Waiting for Secondary Redis to be ready..."
-    sleep 2
-done
-print_success "Secondary Redis is ready!"
 
 # Start monitoring
 print_status "Starting monitoring services..."

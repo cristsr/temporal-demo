@@ -21,7 +21,6 @@ import { CacheInterceptor } from "../interceptors/cache.interceptor";
 import { TemporalService } from "../services/temporal.service";
 import { Order } from "../entities/postgres";
 import { Product } from "../entities/mongo";
-import { ResilienceManagerService } from "@/services";
 
 interface ServiceStatus {
   name: string;
@@ -59,7 +58,6 @@ export class SystemController {
     private readonly orderRepository: Repository<Order>,
     @InjectModel(Product.name)
     private readonly productModel: Model<Product>,
-    private readonly resilienceManager: ResilienceManagerService,
   ) {
     this.initializeServiceMonitoring();
   }
@@ -565,91 +563,6 @@ export class SystemController {
           success: false,
           error: "Failed to clear cache",
           code: "CACHE_CLEAR_FAILED",
-        },
-        HttpStatus.INTERNAL_SERVER_ERROR,
-      );
-    }
-  }
-  @Get("resilience/status")
-  @ApiOperation({ summary: "Get resilience system status" })
-  async getResilienceStatus() {
-    try {
-      const resilienceManager = this.resilienceManager.getHealthStatus();
-
-      return {
-        success: true,
-        data: {
-          ...resilienceManager,
-          timestamp: new Date().toISOString(),
-        },
-      };
-    } catch (error) {
-      this.logger.error("Error getting resilience status:", error);
-      return {
-        success: false,
-        error: "Failed to get resilience status",
-        timestamp: new Date().toISOString(),
-      };
-    }
-  }
-
-  @Post("resilience/failover/:service")
-  @ApiOperation({ summary: "Force failover for a specific service" })
-  async forceFailover(@Param("service") service: string) {
-    try {
-      await this.resilienceManager.activateFallback(service);
-
-      return {
-        success: true,
-        message: `Failover activated for ${service}`,
-        timestamp: new Date().toISOString(),
-      };
-    } catch (error) {
-      this.logger.error(`Error forcing failover for ${service}:`, error);
-      throw new HttpException(
-        {
-          success: false,
-          error: `Failed to force failover: ${error.message}`,
-        },
-        HttpStatus.INTERNAL_SERVER_ERROR,
-      );
-    }
-  }
-
-  @Get("resilience/workflows/:workflowId")
-  @ApiOperation({ summary: "Get workflow state from resilience system" })
-  async getWorkflowFromResilience(@Param("workflowId") workflowId: string) {
-    try {
-      const state = await this.resilienceManager.getWorkflowState(workflowId);
-
-      if (!state) {
-        throw new HttpException(
-          {
-            success: false,
-            error: "Workflow not found in any storage layer",
-          },
-          HttpStatus.NOT_FOUND,
-        );
-      }
-
-      return {
-        success: true,
-        data: state,
-        timestamp: new Date().toISOString(),
-      };
-    } catch (error) {
-      if (error instanceof HttpException) {
-        throw error;
-      }
-
-      this.logger.error(
-        `Error getting workflow ${workflowId} from resilience:`,
-        error,
-      );
-      throw new HttpException(
-        {
-          success: false,
-          error: `Failed to get workflow: ${error.message}`,
         },
         HttpStatus.INTERNAL_SERVER_ERROR,
       );
