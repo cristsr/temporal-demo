@@ -1,0 +1,905 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Vanti Middleware - Dashboard de Monitoreo</title>
+    <link href="https://cdn.jsdelivr.net/npm/tailwindcss@2.2.19/dist/tailwind.min.css" rel="stylesheet">
+    <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.0.0/css/all.min.css">
+    <script src="https://cdn.jsdelivr.net/npm/chart.js"></script>
+    <script src="https://cdnjs.cloudflare.com/ajax/libs/socket.io/4.7.2/socket.io.js"></script>
+    <style>
+        .status-indicator {
+            width: 12px;
+            height: 12px;
+            border-radius: 50%;
+            display: inline-block;
+        }
+        .status-healthy { background-color: #10b981; }
+        .status-warning { background-color: #f59e0b; }
+        .status-error { background-color: #ef4444; }
+        .status-unknown { background-color: #6b7280; }
+
+        .metric-card {
+            transition: all 0.3s ease;
+            border-left: 4px solid transparent;
+        }
+        .metric-card:hover {
+            transform: translateY(-2px);
+            box-shadow: 0 10px 25px -5px rgba(0, 0, 0, 0.1);
+        }
+        .metric-card.healthy { border-left-color: #10b981; }
+        .metric-card.warning { border-left-color: #f59e0b; }
+        .metric-card.error { border-left-color: #ef4444; }
+
+        .log-entry {
+            font-family: 'Courier New', monospace;
+            font-size: 12px;
+        }
+        .log-info { color: #3b82f6; }
+        .log-warn { color: #f59e0b; }
+        .log-error { color: #ef4444; }
+        .log-debug { color: #6b7280; }
+
+        .chart-container {
+            position: relative;
+            height: 300px;
+        }
+
+        @keyframes pulse {
+            0%, 100% { opacity: 1; }
+            50% { opacity: 0.5; }
+        }
+        .updating { animation: pulse 1s infinite; }
+
+        .service-grid {
+            display: grid;
+            grid-template-columns: repeat(auto-fit, minmax(250px, 1fr));
+            gap: 1rem;
+        }
+
+        .workflow-status {
+            padding: 2px 8px;
+            border-radius: 12px;
+            font-size: 10px;
+            font-weight: bold;
+            text-transform: uppercase;
+        }
+        .workflow-running { background-color: #dbeafe; color: #1e40af; }
+        .workflow-completed { background-color: #dcfce7; color: #166534; }
+        .workflow-failed { background-color: #fee2e2; color: #dc2626; }
+        .workflow-cancelled { background-color: #f3f4f6; color: #374151; }
+    </style>
+</head>
+<body class="bg-gray-100 min-h-screen">
+    <!-- Header -->
+    <header class="bg-white shadow-sm border-b border-gray-200">
+        <div class="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8">
+            <div class="flex justify-between items-center py-4">
+                <div class="flex items-center">
+                    <div class="flex-shrink-0">
+                        <h1 class="text-2xl font-bold text-gray-900">
+                            <i class="fas fa-chart-line text-blue-600 mr-2"></i>
+                            Vanti Middleware Dashboard
+                        </h1>
+                    </div>
+                    <div class="ml-4">
+                        <span class="status-indicator" id="connection-status"></span>
+                        <span class="text-sm text-gray-600 ml-2" id="connection-text">Conectando...</span>
+                    </div>
+                </div>
+                <div class="flex items-center space-x-4">
+                    <button id="refresh-btn" class="bg-blue-600 hover:bg-blue-700 text-white px-4 py-2 rounded-md text-sm font-medium">
+                        <i class="fas fa-sync-alt mr-1"></i> Actualizar
+                    </button>
+                    <div class="text-sm text-gray-500">
+                        Última actualización: <span id="last-update">--:--:--</span>
+                    </div>
+                </div>
+            </div>
+        </div>
+    </header>
+
+    <div class="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 py-6">
+        <!-- System Overview -->
+        <div class="grid grid-cols-1 md:grid-cols-4 gap-6 mb-8">
+            <div class="bg-white overflow-hidden shadow rounded-lg">
+                <div class="p-5">
+                    <div class="flex items-center">
+                        <div class="flex-shrink-0">
+                            <i class="fas fa-server text-2xl text-blue-600"></i>
+                        </div>
+                        <div class="ml-5 w-0 flex-1">
+                            <dl>
+                                <dt class="text-sm font-medium text-gray-500 truncate">Estado del Sistema</dt>
+                                <dd class="text-lg font-medium text-gray-900" id="system-status">Verificando...</dd>
+                            </dl>
+                        </div>
+                    </div>
+                </div>
+            </div>
+
+            <div class="bg-white overflow-hidden shadow rounded-lg">
+                <div class="p-5">
+                    <div class="flex items-center">
+                        <div class="flex-shrink-0">
+                            <i class="fas fa-clock text-2xl text-green-600"></i>
+                        </div>
+                        <div class="ml-5 w-0 flex-1">
+                            <dl>
+                                <dt class="text-sm font-medium text-gray-500 truncate">Uptime</dt>
+                                <dd class="text-lg font-medium text-gray-900" id="uptime">--</dd>
+                            </dl>
+                        </div>
+                    </div>
+                </div>
+            </div>
+
+            <div class="bg-white overflow-hidden shadow rounded-lg">
+                <div class="p-5">
+                    <div class="flex items-center">
+                        <div class="flex-shrink-0">
+                            <i class="fas fa-chart-line text-2xl text-purple-600"></i>
+                        </div>
+                        <div class="ml-5 w-0 flex-1">
+                            <dl>
+                                <dt class="text-sm font-medium text-gray-500 truncate">RPS</dt>
+                                <dd class="text-lg font-medium text-gray-900" id="rps">0</dd>
+                            </dl>
+                        </div>
+                    </div>
+                </div>
+            </div>
+
+            <div class="bg-white overflow-hidden shadow rounded-lg">
+                <div class="p-5">
+                    <div class="flex items-center">
+                        <div class="flex-shrink-0">
+                            <i class="fas fa-memory text-2xl text-orange-600"></i>
+                        </div>
+                        <div class="ml-5 w-0 flex-1">
+                            <dl>
+                                <dt class="text-sm font-medium text-gray-500 truncate">Memoria</dt>
+                                <dd class="text-lg font-medium text-gray-900" id="memory-usage">0%</dd>
+                            </dl>
+                        </div>
+                    </div>
+                </div>
+            </div>
+        </div>
+
+        <!-- Services Status -->
+        <div class="bg-white shadow rounded-lg mb-8">
+            <div class="px-4 py-5 sm:p-6">
+                <h3 class="text-lg leading-6 font-medium text-gray-900 mb-4">
+                    <i class="fas fa-cogs mr-2"></i>Estado de Servicios
+                </h3>
+                <div class="service-grid" id="services-grid">
+                    <!-- Services will be populated here -->
+                </div>
+            </div>
+        </div>
+
+        <!-- Métricas en tiempo real -->
+        <div class="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-4 gap-6 mb-8">
+            <!-- RPS Métrica -->
+            <div class="bg-gradient-to-r from-blue-400 to-blue-600 overflow-hidden shadow rounded-lg">
+                <div class="p-5">
+                    <div class="flex items-center">
+                        <div class="flex-shrink-0">
+                            <i class="fas fa-bolt text-white text-2xl"></i>
+                        </div>
+                        <div class="ml-5 w-0 flex-1">
+                            <dl>
+                                <dt class="text-sm font-medium text-blue-100 truncate">Requests/seg</dt>
+                                <dd class="text-lg font-medium text-white" id="current-rps">0</dd>
+                            </dl>
+                        </div>
+                    </div>
+                </div>
+            </div>
+
+            <!-- Latencia Métrica -->
+            <div class="bg-gradient-to-r from-green-400 to-green-600 overflow-hidden shadow rounded-lg">
+                <div class="p-5">
+                    <div class="flex items-center">
+                        <div class="flex-shrink-0">
+                            <i class="fas fa-clock text-white text-2xl"></i>
+                        </div>
+                        <div class="ml-5 w-0 flex-1">
+                            <dl>
+                                <dt class="text-sm font-medium text-green-100 truncate">Latencia</dt>
+                                <dd class="text-lg font-medium text-white" id="current-latency">0ms</dd>
+                            </dl>
+                        </div>
+                    </div>
+                </div>
+            </div>
+
+            <!-- CPU Usage -->
+            <div class="bg-gradient-to-r from-yellow-400 to-yellow-600 overflow-hidden shadow rounded-lg">
+                <div class="p-5">
+                    <div class="flex items-center">
+                        <div class="flex-shrink-0">
+                            <i class="fas fa-microchip text-white text-2xl"></i>
+                        </div>
+                        <div class="ml-5 w-0 flex-1">
+                            <dl>
+                                <dt class="text-sm font-medium text-yellow-100 truncate">CPU</dt>
+                                <dd class="text-lg font-medium text-white" id="current-cpu">0%</dd>
+                            </dl>
+                        </div>
+                    </div>
+                </div>
+            </div>
+
+            <!-- Memory Usage -->
+            <div class="bg-gradient-to-r from-purple-400 to-purple-600 overflow-hidden shadow rounded-lg">
+                <div class="p-5">
+                    <div class="flex items-center">
+                        <div class="flex-shrink-0">
+                            <i class="fas fa-memory text-white text-2xl"></i>
+                        </div>
+                        <div class="ml-5 w-0 flex-1">
+                            <dl>
+                                <dt class="text-sm font-medium text-purple-100 truncate">Memoria</dt>
+                                <dd class="text-lg font-medium text-white" id="current-memory">0MB</dd>
+                            </dl>
+                        </div>
+                    </div>
+                </div>
+            </div>
+        </div>
+
+        <div class="grid grid-cols-1 lg:grid-cols-2 gap-8 mb-8">
+            <!-- Redis Cluster Status -->
+            <div class="bg-white shadow rounded-lg">
+                <div class="px-4 py-5 sm:p-6">
+                    <h3 class="text-lg leading-6 font-medium text-gray-900 mb-4">
+                        <i class="fas fa-database mr-2 text-red-600"></i>Redis Cluster
+                    </h3>
+                    <div id="redis-cluster-info">
+                        <!-- Redis cluster info will be populated here -->
+                    </div>
+                </div>
+            </div>
+
+            <!-- Cache Metrics -->
+            <div class="bg-white shadow rounded-lg">
+                <div class="px-4 py-5 sm:p-6">
+                    <h3 class="text-lg leading-6 font-medium text-gray-900 mb-4">
+                        <i class="fas fa-tachometer-alt mr-2 text-blue-600"></i>Métricas de Cache
+                    </h3>
+                    <div class="grid grid-cols-2 gap-4">
+                        <div class="text-center">
+                            <div class="text-2xl font-bold text-green-600" id="cache-hit-rate">0%</div>
+                            <div class="text-sm text-gray-500">Hit Rate</div>
+                        </div>
+                        <div class="text-center">
+                            <div class="text-2xl font-bold text-blue-600" id="cache-operations">0</div>
+                            <div class="text-sm text-gray-500">Operaciones/min</div>
+                        </div>
+                    </div>
+                    <div class="mt-4">
+                        <canvas id="cache-chart"></canvas>
+                    </div>
+                </div>
+            </div>
+        </div>
+
+        <!-- Temporal Workflows -->
+        <div class="bg-white shadow rounded-lg mb-8">
+            <div class="px-4 py-5 sm:p-6">
+                <h3 class="text-lg leading-6 font-medium text-gray-900 mb-4">
+                    <i class="fas fa-project-diagram mr-2 text-purple-600"></i>Temporal Workflows
+                </h3>
+                <div class="overflow-x-auto">
+                    <table class="min-w-full divide-y divide-gray-200">
+                        <thead class="bg-gray-50">
+                            <tr>
+                                <th class="px-6 py-3 text-left text-xs font-medium text-gray-500 uppercase tracking-wider">Workflow ID</th>
+                                <th class="px-6 py-3 text-left text-xs font-medium text-gray-500 uppercase tracking-wider">Tipo</th>
+                                <th class="px-6 py-3 text-left text-xs font-medium text-gray-500 uppercase tracking-wider">Estado</th>
+                                <th class="px-6 py-3 text-left text-xs font-medium text-gray-500 uppercase tracking-wider">Inicio</th>
+                                <th class="px-6 py-3 text-left text-xs font-medium text-gray-500 uppercase tracking-wider">Duración</th>
+                            </tr>
+                        </thead>
+                        <tbody id="workflows-table" class="bg-white divide-y divide-gray-200">
+                            <!-- Workflows will be populated here -->
+                        </tbody>
+                    </table>
+                </div>
+            </div>
+        </div>
+
+        <div class="grid grid-cols-1 lg:grid-cols-2 gap-8">
+            <!-- Performance Metrics -->
+            <div class="bg-white shadow rounded-lg">
+                <div class="px-4 py-5 sm:p-6">
+                    <h3 class="text-lg leading-6 font-medium text-gray-900 mb-4">
+                        <i class="fas fa-chart-area mr-2 text-green-600"></i>Rendimiento
+                    </h3>
+                    <div class="chart-container">
+                        <canvas id="performance-chart"></canvas>
+                    </div>
+                </div>
+            </div>
+
+            <!-- System Logs -->
+            <div class="bg-white shadow rounded-lg">
+                <div class="px-4 py-5 sm:p-6">
+                    <h3 class="text-lg leading-6 font-medium text-gray-900 mb-4">
+                        <i class="fas fa-terminal mr-2 text-gray-600"></i>Logs del Sistema
+                    </h3>
+                    <div class="bg-gray-900 text-green-400 p-4 rounded-md h-80 overflow-y-auto font-mono text-sm" id="system-logs">
+                        <!-- Logs will be populated here -->
+                    </div>
+                </div>
+            </div>
+        </div>
+    </div>
+
+    <script>
+        class VantiDashboard {
+            constructor() {
+                this.socket = null;
+                this.charts = {};
+                this.lastUpdate = new Date();
+                this.isConnected = false;
+                this.services = [
+                    'PostgreSQL',
+                    'Redis Cluster',
+                    'Temporal Server',
+                    'Temporal Worker',
+                    'Jaeger',
+                    'Prometheus',
+                    'Grafana'
+                ];
+
+                this.init();
+            }
+
+            init() {
+                this.setupSocketConnection();
+                this.setupCharts();
+                this.setupEventListeners();
+                this.startDataFetching();
+            }
+
+            setupSocketConnection() {
+                // Try to connect to WebSocket for real-time updates
+                try {
+                    this.socket = io('/dashboard', {
+                        transports: ['websocket', 'polling'],
+                        upgrade: true,
+                        rememberUpgrade: true
+                    });
+
+                    this.socket.on('connect', () => {
+                        this.updateConnectionStatus(true);
+                        console.log('Connected to WebSocket Dashboard namespace');
+
+                        // Request initial data
+                        this.socket.emit('requestMetrics');
+                        this.socket.emit('requestHealth');
+                        this.socket.emit('requestWorkflows');
+                    });
+
+                    this.socket.on('disconnect', () => {
+                        this.updateConnectionStatus(false);
+                        console.log('Disconnected from WebSocket');
+                    });
+
+                    this.socket.on('connect_error', (error) => {
+                        console.warn('WebSocket connection error:', error);
+                        this.updateConnectionStatus(false);
+                    });
+
+                    this.socket.on('metricsUpdate', (data) => {
+                        console.log('Received real-time metrics:', data);
+                        this.updateMetricsFromSocket(data);
+                    });
+
+                    this.socket.on('healthUpdate', (data) => {
+                        console.log('Received real-time health:', data);
+                        this.updateHealthFromSocket(data);
+                    });
+
+                    this.socket.on('workflowsUpdate', (data) => {
+                        console.log('Received real-time workflows:', data);
+                        this.updateWorkflowsFromSocket(data);
+                    });
+
+                } catch (error) {
+                    console.warn('WebSocket not available, using polling');
+                    this.updateConnectionStatus(false);
+                }
+            }
+
+            updateConnectionStatus(connected) {
+                this.isConnected = connected;
+                const statusEl = document.getElementById('connection-status');
+                const textEl = document.getElementById('connection-text');
+
+                if (connected) {
+                    statusEl.className = 'status-indicator status-healthy';
+                    textEl.textContent = 'Conectado (Tiempo Real)';
+                } else {
+                    statusEl.className = 'status-indicator status-warning';
+                    textEl.textContent = 'Conectado (Polling)';
+                }
+            }
+
+            setupCharts() {
+                // Cache Performance Chart
+                const cacheCtx = document.getElementById('cache-chart').getContext('2d');
+                this.charts.cache = new Chart(cacheCtx, {
+                    type: 'doughnut',
+                    data: {
+                        labels: ['Hits', 'Misses'],
+                        datasets: [{
+                            data: [85, 15],
+                            backgroundColor: ['#10b981', '#ef4444'],
+                            borderWidth: 0
+                        }]
+                    },
+                    options: {
+                        responsive: true,
+                        maintainAspectRatio: false,
+                        plugins: {
+                            legend: {
+                                position: 'bottom'
+                            }
+                        }
+                    }
+                });
+
+                // Performance Chart
+                const perfCtx = document.getElementById('performance-chart').getContext('2d');
+                this.charts.performance = new Chart(perfCtx, {
+                    type: 'line',
+                    data: {
+                        labels: [],
+                        datasets: [
+                            {
+                                label: 'RPS',
+                                data: [],
+                                borderColor: '#3b82f6',
+                                backgroundColor: 'rgba(59, 130, 246, 0.1)',
+                                fill: true,
+                                tension: 0.4
+                            },
+                            {
+                                label: 'Latencia (ms)',
+                                data: [],
+                                borderColor: '#f59e0b',
+                                backgroundColor: 'rgba(245, 158, 11, 0.1)',
+                                fill: true,
+                                tension: 0.4,
+                                yAxisID: 'y1'
+                            }
+                        ]
+                    },
+                    options: {
+                        responsive: true,
+                        maintainAspectRatio: false,
+                        scales: {
+                            y: {
+                                type: 'linear',
+                                display: true,
+                                position: 'left',
+                            },
+                            y1: {
+                                type: 'linear',
+                                display: true,
+                                position: 'right',
+                                grid: {
+                                    drawOnChartArea: false,
+                                },
+                            }
+                        }
+                    }
+                });
+            }
+
+            setupEventListeners() {
+                document.getElementById('refresh-btn').addEventListener('click', () => {
+                    this.fetchAllData();
+                });
+            }
+
+            startDataFetching() {
+                this.fetchAllData();
+                // Update every 5 seconds if not using WebSocket
+                if (!this.isConnected) {
+                    setInterval(() => this.fetchAllData(), 5000);
+                }
+
+                // Update timestamp every second
+                setInterval(() => this.updateTimestamp(), 1000);
+            }
+
+            async fetchAllData() {
+                try {
+                    await Promise.all([
+                        this.fetchSystemStatus(),
+                        this.fetchServicesStatus(),
+                        this.fetchRedisClusterInfo(),
+                        this.fetchTemporalWorkflows(),
+                        this.fetchMetrics()
+                    ]);
+                    this.lastUpdate = new Date();
+                } catch (error) {
+                    console.error('Error fetching data:', error);
+                    this.addLogEntry({
+                        level: 'error',
+                        message: 'Error fetching dashboard data: ' + error.message,
+                        timestamp: new Date().toISOString()
+                    });
+                }
+            }
+
+            async fetchSystemStatus() {
+                try {
+                    const response = await fetch('/api/health');
+                    const data = await response.json();
+
+                    document.getElementById('system-status').textContent =
+                        data.status === 'ok' ? 'Operativo' : 'Con errores';
+                    document.getElementById('uptime').textContent =
+                        this.formatUptime(data.uptime || 0);
+                    document.getElementById('memory-usage').textContent =
+                        Math.round(data.memory?.heapUsed / data.memory?.heapTotal * 100 || 0) + '%';
+
+                } catch (error) {
+                    document.getElementById('system-status').textContent = 'Error';
+                }
+            }
+
+            async fetchServicesStatus() {
+                try {
+                    const response = await fetch('/api/health/detailed');
+                    const data = await response.json();
+
+                    const grid = document.getElementById('services-grid');
+                    grid.innerHTML = '';
+
+                    this.services.forEach(service => {
+                        const serviceData = data.services?.[service.toLowerCase().replace(' ', '_')] ||
+                                          { status: 'unknown', message: 'No disponible' };
+
+                        const card = this.createServiceCard(service, serviceData);
+                        grid.appendChild(card);
+                    });
+
+                } catch (error) {
+                    console.error('Error fetching services status:', error);
+                }
+            }
+
+            createServiceCard(serviceName, serviceData) {
+                const div = document.createElement('div');
+                const statusClass = this.getStatusClass(serviceData.status);
+
+                div.className = `metric-card bg-white p-4 rounded-lg shadow ${statusClass}`;
+                div.innerHTML = `
+                    <div class="flex items-center justify-between">
+                        <div>
+                            <h4 class="text-sm font-medium text-gray-900">${serviceName}</h4>
+                            <p class="text-xs text-gray-500 mt-1">${serviceData.message || 'Estado normal'}</p>
+                        </div>
+                        <span class="status-indicator status-${serviceData.status}"></span>
+                    </div>
+                    ${serviceData.metrics ? `
+                        <div class="mt-2 text-xs text-gray-600">
+                            ${Object.entries(serviceData.metrics).map(([key, value]) =>
+                                `<div>${key}: ${value}</div>`
+                            ).join('')}
+                        </div>
+                    ` : ''}
+                `;
+
+                return div;
+            }
+
+            async fetchRedisClusterInfo() {
+                try {
+                    const response = await fetch('/api/health/redis');
+                    const data = await response.json();
+
+                    const container = document.getElementById('redis-cluster-info');
+                    container.innerHTML = `
+                        <div class="grid grid-cols-2 gap-4 mb-4">
+                            <div class="text-center">
+                                <div class="text-lg font-bold text-blue-600">${data.nodes?.length || 0}</div>
+                                <div class="text-sm text-gray-500">Nodos</div>
+                            </div>
+                            <div class="text-center">
+                                <div class="text-lg font-bold text-green-600">${data.slots || '0/16384'}</div>
+                                <div class="text-sm text-gray-500">Slots</div>
+                            </div>
+                        </div>
+                        <div class="space-y-2">
+                            ${(data.nodes || []).map(node => `
+                                <div class="flex items-center justify-between p-2 bg-gray-50 rounded">
+                                    <span class="text-sm font-medium">${node.host}:${node.port}</span>
+                                    <div class="flex items-center">
+                                        <span class="status-indicator status-${node.status}"></span>
+                                        <span class="text-xs text-gray-500 ml-2">${node.role}</span>
+                                    </div>
+                                </div>
+                            `).join('')}
+                        </div>
+                    `;
+
+                } catch (error) {
+                    document.getElementById('redis-cluster-info').innerHTML =
+                        '<div class="text-red-500 text-sm">Error cargando información del cluster</div>';
+                }
+            }
+
+            async fetchTemporalWorkflows() {
+                try {
+                    const response = await fetch('/api/workflows');
+                    const data = await response.json();
+
+                    const tbody = document.getElementById('workflows-table');
+                    tbody.innerHTML = (data.workflows || []).map(workflow => `
+                        <tr>
+                            <td class="px-6 py-4 whitespace-nowrap text-sm font-medium text-gray-900">
+                                ${workflow.workflowId || 'N/A'}
+                            </td>
+                            <td class="px-6 py-4 whitespace-nowrap text-sm text-gray-500">
+                                ${workflow.type || 'N/A'}
+                            </td>
+                            <td class="px-6 py-4 whitespace-nowrap">
+                                <span class="workflow-status workflow-${(workflow.status || 'unknown').toLowerCase()}">
+                                    ${workflow.status || 'unknown'}
+                                </span>
+                            </td>
+                            <td class="px-6 py-4 whitespace-nowrap text-sm text-gray-500">
+                                ${workflow.startTime ? new Date(workflow.startTime).toLocaleString() : 'N/A'}
+                            </td>
+                            <td class="px-6 py-4 whitespace-nowrap text-sm text-gray-500">
+                                ${this.calculateDuration(workflow.startTime, workflow.closeTime)}
+                            </td>
+                        </tr>
+                    `).join('');
+
+                    if (!data.workflows || data.workflows.length === 0) {
+                        tbody.innerHTML = `
+                            <tr>
+                                <td colspan="5" class="px-6 py-4 text-center text-sm text-gray-500">
+                                    No hay workflows activos
+                                </td>
+                            </tr>
+                        `;
+                    }
+
+                } catch (error) {
+                    console.error('Error fetching workflows:', error);
+                }
+            }
+
+            async fetchMetrics() {
+                try {
+                    const response = await fetch('/api/metrics');
+                    const data = await response.json();
+
+                    // Update real-time metric cards
+                    document.getElementById('current-rps').textContent = data.rps || 0;
+                    document.getElementById('current-latency').textContent = (data.latency || 0) + 'ms';
+                    document.getElementById('current-cpu').textContent = (data.system?.cpu || 0) + '%';
+                    const memoryMB = Math.round((data.memory?.heapUsed || 0) / 1024 / 1024);
+                    document.getElementById('current-memory').textContent = memoryMB + 'MB';
+
+                    // Update overview metrics
+                    document.getElementById('rps').textContent = data.rps || 0;
+                    document.getElementById('cache-hit-rate').textContent =
+                        Math.round(data.cache?.hitRate * 100 || 0) + '%';
+                    document.getElementById('cache-operations').textContent =
+                        data.cache?.operationsPerMinute || 0;
+
+                    // Update charts
+                    this.updatePerformanceChart(data);
+                    this.updateCacheChart(data.cache);
+
+                } catch (error) {
+                    console.error('Error fetching metrics:', error);
+                }
+            }
+
+            updatePerformanceChart(data) {
+                const chart = this.charts.performance;
+                const now = new Date().toLocaleTimeString();
+
+                // Keep only last 20 data points
+                if (chart.data.labels.length >= 20) {
+                    chart.data.labels.shift();
+                    chart.data.datasets[0].data.shift();
+                    chart.data.datasets[1].data.shift();
+                }
+
+                chart.data.labels.push(now);
+                chart.data.datasets[0].data.push(data.rps || 0);
+                chart.data.datasets[1].data.push(data.latency || 0);
+                chart.update('none');
+            }
+
+            updateCacheChart(cacheData) {
+                if (cacheData && this.charts.cache) {
+                    const hitRate = cacheData.hitRate * 100;
+                    const missRate = 100 - hitRate;
+
+                    this.charts.cache.data.datasets[0].data = [hitRate, missRate];
+                    this.charts.cache.update('none');
+                }
+            }
+
+            addLogEntry(logEntry) {
+                const logsContainer = document.getElementById('system-logs');
+                const timestamp = new Date(logEntry.timestamp).toLocaleTimeString();
+                const levelClass = `log-${logEntry.level}`;
+
+                const entry = document.createElement('div');
+                entry.className = `log-entry ${levelClass}`;
+                entry.innerHTML = `[${timestamp}] [${logEntry.level.toUpperCase()}] ${logEntry.message}`;
+
+                logsContainer.appendChild(entry);
+
+                // Keep only last 100 entries
+                while (logsContainer.children.length > 100) {
+                    logsContainer.removeChild(logsContainer.firstChild);
+                }
+
+                // Auto-scroll to bottom
+                logsContainer.scrollTop = logsContainer.scrollHeight;
+            }
+
+            // WebSocket specific update methods
+            updateMetricsFromSocket(data) {
+                // Update real-time metric cards
+                document.getElementById('current-rps').textContent = data.rps || 0;
+                document.getElementById('current-latency').textContent = (data.latency || 0) + 'ms';
+                document.getElementById('current-cpu').textContent = (data.system?.cpu || 0) + '%';
+                const memoryMB = Math.round((data.memory?.heapUsed || 0) / 1024 / 1024);
+                document.getElementById('current-memory').textContent = memoryMB + 'MB';
+
+                // Update overview metrics
+                document.getElementById('rps').textContent = data.rps || 0;
+                document.getElementById('cache-hit-rate').textContent =
+                    Math.round(data.cache?.hitRate * 100 || 0) + '%';
+                document.getElementById('cache-operations').textContent =
+                    data.cache?.operationsPerMinute || 0;
+
+                // Update charts
+                this.updatePerformanceChart(data);
+                this.updateCacheChart(data.cache);
+
+                this.updateTimestamp();
+            }
+
+            updateHealthFromSocket(data) {
+                // Update system health status
+                const overallStatus = data.overall || 'unknown';
+                const statusElement = document.getElementById('system-status');
+                if (statusElement) {
+                    statusElement.textContent = this.getStatusText(overallStatus);
+                    statusElement.className = `status-indicator status-${overallStatus}`;
+                }
+
+                // Update individual service statuses
+                Object.entries(data.services || {}).forEach(([service, status]) => {
+                    const serviceElement = document.getElementById(`status-${service}`);
+                    if (serviceElement) {
+                        serviceElement.className = `status-indicator status-${status.status}`;
+                        serviceElement.title = status.message || 'Unknown status';
+                    }
+                });
+
+                this.updateTimestamp();
+            }
+
+            updateWorkflowsFromSocket(data) {
+                const tbody = document.getElementById('workflows-table');
+                if (tbody) {
+                    tbody.innerHTML = (data.workflows || []).map(workflow => `
+                        <tr>
+                            <td class="px-6 py-4 whitespace-nowrap text-sm font-medium text-gray-900">
+                                ${workflow.workflowId || 'N/A'}
+                            </td>
+                            <td class="px-6 py-4 whitespace-nowrap text-sm text-gray-500">
+                                ${workflow.type || 'N/A'}
+                            </td>
+                            <td class="px-6 py-4 whitespace-nowrap">
+                                <span class="workflow-status workflow-${(workflow.status?.name || 'unknown').toLowerCase()}">
+                                    ${workflow.status?.name || 'unknown'}
+                                </span>
+                            </td>
+                            <td class="px-6 py-4 whitespace-nowrap text-sm text-gray-500">
+                                ${workflow.startTime ? new Date(workflow.startTime).toLocaleString() : 'N/A'}
+                            </td>
+                        </tr>
+                    `).join('');
+                }
+
+                this.updateTimestamp();
+            }
+
+            getStatusText(status) {
+                switch (status) {
+                    case 'healthy': return 'Saludable';
+                    case 'warning': return 'Advertencia';
+                    case 'degraded': return 'Degradado';
+                    case 'error': return 'Error';
+                    default: return 'Desconocido';
+                }
+            }
+
+            updateTimestamp() {
+                document.getElementById('last-update').textContent =
+                    this.lastUpdate.toLocaleTimeString();
+            }
+
+            getStatusClass(status) {
+                switch (status) {
+                    case 'healthy':
+                    case 'ok':
+                        return 'healthy';
+                    case 'warning':
+                        return 'warning';
+                    case 'error':
+                    case 'failed':
+                        return 'error';
+                    default:
+                        return '';
+                }
+            }
+
+            formatUptime(seconds) {
+                const days = Math.floor(seconds / (24 * 3600));
+                const hours = Math.floor((seconds % (24 * 3600)) / 3600);
+                const minutes = Math.floor((seconds % 3600) / 60);
+
+                if (days > 0) return `${days}d ${hours}h`;
+                if (hours > 0) return `${hours}h ${minutes}m`;
+                return `${minutes}m`;
+            }
+
+            calculateDuration(startTime, endTime) {
+                if (!startTime) return 'N/A';
+
+                const start = new Date(startTime);
+                const end = endTime ? new Date(endTime) : new Date();
+                const duration = end - start;
+
+                if (duration < 1000) return `${duration}ms`;
+                if (duration < 60000) return `${Math.round(duration / 1000)}s`;
+                if (duration < 3600000) return `${Math.round(duration / 60000)}m`;
+                return `${Math.round(duration / 3600000)}h`;
+            }
+
+            updateMetrics(data) {
+                // Real-time updates from WebSocket
+                if (data.rps !== undefined) {
+                    document.getElementById('rps').textContent = data.rps;
+                }
+                if (data.memory !== undefined) {
+                    document.getElementById('memory-usage').textContent =
+                        Math.round(data.memory.heapUsed / data.memory.heapTotal * 100) + '%';
+                }
+                if (data.cache) {
+                    this.updateCacheChart(data.cache);
+                }
+
+                this.updatePerformanceChart(data);
+            }
+        }
+
+        // Initialize dashboard when page loads
+        document.addEventListener('DOMContentLoaded', () => {
+            new VantiDashboard();
+        });
+    </script>
+</body>
+</html>

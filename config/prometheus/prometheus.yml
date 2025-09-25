@@ -1,0 +1,33 @@
+global:
+  scrape_interval: 15s
+  evaluation_interval: 15s
+
+rule_files:
+  # - "first_rules.yml"
+  # - "second_rules.yml"
+
+scrape_configs:
+  # Prometheus itself
+  - job_name: 'prometheus'
+    static_configs:
+      - targets: ['localhost:9090']
+
+  # Ecommerce Middleware
+  - job_name: 'ecommerce-middleware'
+    static_configs:
+      - targets: ['ecommerce-middleware:9464']
+    scrape_interval: 5s
+    metrics_path: '/metrics'
+
+  # Temporal Server (metrics port)
+  - job_name: 'temporal-server'
+    static_configs:
+      - targets: ['temporal-server:7233']
+    scrape_interval: 10s
+    metrics_path: '/metrics'
+
+  # Node Exporter para containers (si está disponible)
+  - job_name: 'node-exporter'
+    static_configs:
+      - targets: ['node-exporter:9100']
+    scrape_interval: 15s

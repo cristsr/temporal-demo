@@ -1,0 +1,270 @@
+version: '3.8'
+
+services:
+  # Redis Cluster (6 nodes: 3 masters + 3 replicas)
+  redis-node-1:
+    image: redis:7.2-alpine
+    container_name: redis-node-1
+    ports:
+      - "7001:7001"
+      - "17001:17001"
+    volumes:
+      - ./config/redis-cluster/redis-node-1.conf:/usr/local/etc/redis/redis.conf
+      - redis-node-1-data:/data
+    command: redis-server /usr/local/etc/redis/redis.conf
+    networks:
+      - ecommerce-network
+
+  redis-node-2:
+    image: redis:7.2-alpine
+    container_name: redis-node-2
+    ports:
+      - "7002:7002"
+      - "17002:17002"
+    volumes:
+      - ./config/redis-cluster/redis-node-2.conf:/usr/local/etc/redis/redis.conf
+      - redis-node-2-data:/data
+    command: redis-server /usr/local/etc/redis/redis.conf
+    networks:
+      - ecommerce-network
+
+  redis-node-3:
+    image: redis:7.2-alpine
+    container_name: redis-node-3
+    ports:
+      - "7003:7003"
+      - "17003:17003"
+    volumes:
+      - ./config/redis-cluster/redis-node-3.conf:/usr/local/etc/redis/redis.conf
+      - redis-node-3-data:/data
+    command: redis-server /usr/local/etc/redis/redis.conf
+    networks:
+      - ecommerce-network
+
+  redis-node-4:
+    image: redis:7.2-alpine
+    container_name: redis-node-4
+    ports:
+      - "7004:7004"
+      - "17004:17004"
+    volumes:
+      - ./config/redis-cluster/redis-node-4.conf:/usr/local/etc/redis/redis.conf
+      - redis-node-4-data:/data
+    command: redis-server /usr/local/etc/redis/redis.conf
+    networks:
+      - ecommerce-network
+
+  redis-node-5:
+    image: redis:7.2-alpine
+    container_name: redis-node-5
+    ports:
+      - "7005:7005"
+      - "17005:17005"
+    volumes:
+      - ./config/redis-cluster/redis-node-5.conf:/usr/local/etc/redis/redis.conf
+      - redis-node-5-data:/data
+    command: redis-server /usr/local/etc/redis/redis.conf
+    networks:
+      - ecommerce-network
+
+  redis-node-6:
+    image: redis:7.2-alpine
+    container_name: redis-node-6
+    ports:
+      - "7006:7006"
+      - "17006:17006"
+    volumes:
+      - ./config/redis-cluster/redis-node-6.conf:/usr/local/etc/redis/redis.conf
+      - redis-node-6-data:/data
+    command: redis-server /usr/local/etc/redis/redis.conf
+    networks:
+      - ecommerce-network
+
+  # Redis Cluster initialization
+  redis-cluster-init:
+    image: redis:7.2-alpine
+    container_name: redis-cluster-init
+    depends_on:
+      - redis-node-1
+      - redis-node-2
+      - redis-node-3
+      - redis-node-4
+      - redis-node-5
+      - redis-node-6
+    command: >
+      sh -c "
+        sleep 30 &&
+        redis-cli --cluster create redis-node-1:7001 redis-node-2:7002 redis-node-3:7003 redis-node-4:7004 redis-node-5:7005 redis-node-6:7006 --cluster-replicas 1 --cluster-yes &&
+        echo 'Cluster created!' &&
+        redis-cli -c -h redis-node-1 -p 7001 set test-key 'hello cluster' &&
+        redis-cli -c -h redis-node-1 -p 7001 get test-key
+      "
+    networks:
+      - ecommerce-network
+
+  # PostgreSQL for application data
+  postgres-app:
+    image: postgres:15-alpine
+    container_name: postgres-app
+    environment:
+      POSTGRES_DB: ecommerce
+      POSTGRES_USER: ecommerce
+      POSTGRES_PASSWORD: ecommerce123
+    ports:
+      - "5432:5432"
+    volumes:
+      - postgres-app-data:/var/lib/postgresql/data
+    networks:
+      - ecommerce-network
+
+  # PostgreSQL for Temporal
+  postgres-temporal:
+    image: postgres:15-alpine
+    container_name: postgres-temporal
+    environment:
+      POSTGRES_DB: temporal
+      POSTGRES_USER: temporal
+      POSTGRES_PASSWORD: temporal123
+    ports:
+      - "5433:5432"
+    volumes:
+      - postgres-temporal-data:/var/lib/postgresql/data
+    networks:
+      - ecommerce-network
+
+  # Temporal Server
+  temporal-server:
+    image: temporalio/auto-setup:latest
+    container_name: temporal-server
+    depends_on:
+      - postgres-temporal
+    environment:
+      - DB=postgres12
+      - DB_PORT=5432
+      - POSTGRES_USER=temporal
+      - POSTGRES_PWD=temporal123
+      - POSTGRES_SEEDS=postgres-temporal
+      - DYNAMIC_CONFIG_FILE_PATH=config/dynamicconfig/development.yaml
+    ports:
+      - "7233:7233"
+    volumes:
+      - ./config/temporal:/etc/temporal/config/dynamicconfig
+    networks:
+      - ecommerce-network
+
+  # Temporal UI
+  temporal-ui:
+    image: temporalio/ui:2.18.0
+    container_name: temporal-ui
+    depends_on:
+      - temporal-server
+    environment:
+      - TEMPORAL_ADDRESS=temporal-server:7233
+      - TEMPORAL_CORS_ORIGINS=http://localhost:3000
+    ports:
+      - "8080:8080"
+    networks:
+      - ecommerce-network
+
+  # Jaeger
+  jaeger:
+    image: jaegertracing/all-in-one:1.50
+    container_name: jaeger
+    environment:
+      - COLLECTOR_OTLP_ENABLED=true
+    ports:
+      - "16686:16686"
+      - "14268:14268"
+      - "14250:14250"
+      - "4317:4317"   # OTLP gRPC
+      - "4318:4318"   # OTLP HTTP
+    networks:
+      - ecommerce-network
+
+  # Prometheus
+  prometheus:
+    image: prom/prometheus:v2.47.0
+    container_name: prometheus
+    ports:
+      - "9090:9090"
+    volumes:
+      - ./config/prometheus/prometheus.yml:/etc/prometheus/prometheus.yml
+      - prometheus-data:/prometheus
+    command:
+      - '--config.file=/etc/prometheus/prometheus.yml'
+      - '--storage.tsdb.path=/prometheus'
+      - '--web.console.libraries=/etc/prometheus/console_libraries'
+      - '--web.console.templates=/etc/prometheus/consoles'
+      - '--storage.tsdb.retention.time=200h'
+      - '--web.enable-lifecycle'
+    networks:
+      - ecommerce-network
+
+  # Grafana
+  grafana:
+    image: grafana/grafana:10.1.0
+    container_name: grafana
+    ports:
+      - "3000:3000"
+    environment:
+      - GF_SECURITY_ADMIN_PASSWORD=admin123
+    volumes:
+      - grafana-data:/var/lib/grafana
+      - ./config/grafana/provisioning:/etc/grafana/provisioning
+      - ./config/grafana/dashboards:/var/lib/grafana/dashboards
+    networks:
+      - ecommerce-network
+
+  # Ecommerce Middleware (Main microservice)
+  ecommerce-middleware:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: ecommerce-middleware
+    ports:
+      - "3002:3001"
+      - "9464:9464"  # Prometheus metrics
+    environment:
+      - NODE_ENV=development
+      - PORT=3001
+      - REDIS_CLUSTER_HOSTS=redis-node-1:7001,redis-node-2:7002,redis-node-3:7003,redis-node-4:7004,redis-node-5:7005,redis-node-6:7006
+      - POSTGRES_HOST=postgres-app
+      - POSTGRES_PORT=5432
+      - POSTGRES_DB=ecommerce
+      - POSTGRES_USER=ecommerce
+      - POSTGRES_PASSWORD=ecommerce123
+      - TEMPORAL_HOST=temporal-server
+      - TEMPORAL_PORT=7233
+      - JAEGER_ENDPOINT=http://jaeger:14268/api/traces
+      - PROMETHEUS_PORT=9464
+    depends_on:
+      - redis-node-1
+      - redis-node-2
+      - redis-node-3
+      - redis-node-4
+      - redis-node-5
+      - redis-node-6
+      - postgres-app
+      - temporal-server
+      - jaeger
+    volumes:
+      - ./src:/app/src
+      - ./package.json:/app/package.json
+    networks:
+      - ecommerce-network
+
+volumes:
+  redis-node-1-data:
+  redis-node-2-data:
+  redis-node-3-data:
+  redis-node-4-data:
+  redis-node-5-data:
+  redis-node-6-data:
+  postgres-app-data:
+  postgres-temporal-data:
+  prometheus-data:
+  grafana-data:
+
+networks:
+  ecommerce-network:
+    driver: bridge
